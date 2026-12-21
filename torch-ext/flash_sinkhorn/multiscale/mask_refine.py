@@ -136,6 +136,11 @@ def refine_mask_exact(
     num_warps, num_stages = _launch_for(LAUNCH, B, B)
     device = x.device
     n, d = x.shape
+    # A 256 x 256 tile with BLOCK_K=32 needs 132096 bytes at three
+    # stages, above the A40 limit of 101376. Keep the usual 16-wide
+    # geometry on its tuned launch and reduce buffering for wider inputs.
+    if B == 256 and d >= 32:
+        num_stages = 2
     m = y.shape[0]
     nnz = int(col.numel())
     if nnz == 0:

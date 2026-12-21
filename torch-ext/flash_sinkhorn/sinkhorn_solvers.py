@@ -20,8 +20,12 @@ from typing import Optional, Sequence, Tuple
 
 import torch
 
-from .kernels._common import dampening, epsilon_schedule, log_weights, max_diameter
+from ._diagnostics import marginal_errors
+from .kernels._common import (
+    dampening, epsilon_schedule, log_weights, max_diameter, validate_iterations, validate_positive, validate_weights,
+)
 from .kernels.sinkhorn_flashstyle_sqeuclid import (
+    _prepare_labels,
     flashsinkhorn_lse,
     flashsinkhorn_lse_fused,
     flashsinkhorn_symmetric_step,
@@ -30,6 +34,20 @@ from .kernels.sinkhorn_flashstyle_sqeuclid import (
 
 
 STOP_MODES = ("potential_linf", "marginal_l1", "marginal_linf")
+
+
+def _validate_inputs(x, y, a, b, n_iters, check_every, threshold):
+    if x.ndim != 2 or y.ndim != 2 or x.shape[1] != y.shape[1] or x.shape[1] == 0:
+        raise ValueError("Expected 2D clouds of the same positive dimension.")
+    if a.shape != (len(x),) or b.shape != (len(y),) or any(t.device != x.device for t in (a, y, b)):
+        raise ValueError("Expected one weight per point, all on the same device.")
+    if n_iters is not None:
+        validate_iterations(n_iters, "n_iters")
+    validate_iterations(check_every, "check_every")
+    if threshold is not None:
+        validate_positive(threshold, "threshold")
+    validate_weights(a, "a")
+    validate_weights(b, "b")
 
 
 def _check_stop_mode(stop_mode: str, rho_x: Optional[float], rho_y: Optional[float],
@@ -62,9 +80,6 @@ def _check_marginal_inputs(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b:
     """
     from .multiscale._preprocess import round_to_tf32
 
-    for name, w in (("a", a), ("b", b)):
-        if w.numel() == 0 or not bool((torch.isfinite(w) & (w >= 0)).all()):
-            raise ValueError(f'stop_mode="{stop_mode}" needs nonempty, finite, nonnegative weights {name}.')
     tf32_inexact = allow_tf32 and any(bool((round_to_tf32(t) != t).any()) for t in (x, y))
     unit = 2.0 ** -11 if tf32_inexact else 2.0 ** -24
     floor = (unit * float(alpha.abs().max() + beta.abs().max()) + 2.0 ** -24 * label_cost_bound) / eps
@@ -137,7 +152,7 @@ def _translate_semi_unbalanced(f_hat, g_hat, alpha, beta, log_a, log_b, rho_x, r
         return f_hat, g_hat
 
     def lse(log_w, t):
-        # log_weights() encodes a zero weight as -1e5; such entries must not enter the sum.
+        # Exclude zero weights, including the legacy finite sentinel.
         return torch.logsumexp(t.masked_fill(log_w <= -1e5, -torch.inf), 0)
 
     if rho_y is not None:
@@ -170,6 +185,7 @@ def sinkhorn_flashstyle_alternating(
     check_every: int = 5,
     stop_mode: str = "potential_linf",
     return_n_iters: bool = False,
+    return_diagnostics: bool = False,
     ott_convention: bool = False,
     # Adaptive padding: mask convergence check to unpadded slices
     n_orig: Optional[int] = None,
@@ -209,6 +225,7 @@ def sinkhorn_flashstyle_alternating(
             "marginal_linf": max(||P 1 - a||_inf, ||P^T 1 - b||_inf) <= threshold.
             Marginal rules need balanced OT and measure the plan before the last update; see API.md, Early Stopping.
         return_n_iters: If True, also return number of iterations used
+        return_diagnostics: Append an FP64 check of the returned plan (O(nm) work, tiled).
         ott_convention: If True, return potentials in OTT convention where
             log marginals are absorbed into potentials:
             - OTT: f = eps*log(a) - eps*LSE[(g-C)/eps], P = exp((f+g-C)/eps)
@@ -231,6 +248,7 @@ def sinkhorn_flashstyle_alternating(
         - rho_x=None, rho_y=float gives strict source constraint, relaxed target
         - damping_f = 1/(1+eps/rho_x), damping_g = 1/(1+eps/rho_y)
     """
+    _validate_inputs(x, y, a, b, n_iters, check_every, threshold)
     n, d = x.shape
     m = y.shape[0]
 
@@ -265,6 +283,7 @@ def sinkhorn_flashstyle_alternating(
     if ott_convention and (rho_x is not None or rho_y is not None):
         raise NotImplementedError("ott_convention=True supports balanced OT only; for unbalanced OT use the default "
                                   "convention (SamplesLoss(backend='alternating', reach=...)).")
+    validate_positive(eps, "eps")
     damp_f = dampening(eps, rho_x)
     damp_g = dampening(eps, rho_y)
 
@@ -301,6 +320,8 @@ def sinkhorn_flashstyle_alternating(
     checked = False  # set when a threshold comparison has run
 
     if ott_convention:
+        f_hat = f_hat.masked_fill(a == 0, -torch.inf)
+        g_hat = g_hat.masked_fill(b == 0, -torch.inf)
         # =================================================================
         # OTT CONVENTION: log marginals OUTSIDE the logsumexp
         # f = eps*log(a) - eps*LSE[(g-C)/eps]
@@ -455,9 +476,11 @@ def sinkhorn_flashstyle_alternating(
         # GeomLoss convention: potentials include ||x||², ||y||² via shifted formulation
         f, g = shifted_to_standard_potentials(f_hat, g_hat, alpha, beta)
 
-    if return_n_iters:
-        return f, g, n_iters_used
-    return f, g
+    result = (f, g, n_iters_used) if return_n_iters else (f, g)
+    if return_diagnostics:
+        stats = marginal_errors(x_f32, y_f32, a, b, f, g, eps, cost_scale=cost_scale, ott=ott_convention)
+        result += (dict(stats, updates=n_iters_used, last_extrapolation=False),)
+    return result
 
 
 def sinkhorn_flashstyle_symmetric(
@@ -490,6 +513,7 @@ def sinkhorn_flashstyle_symmetric(
     check_every: int = 5,
     stop_mode: str = "potential_linf",
     return_n_iters: bool = False,
+    return_diagnostics: bool = False,
     return_prelast: bool = False,
     # Warm-start parameters (standard potentials, not shifted)
     f_init: Optional[torch.Tensor] = None,  # Initial f potential [n]
@@ -544,6 +568,7 @@ def sinkhorn_flashstyle_symmetric(
             Every rule is checked only at the final eps. Marginal rules need balanced OT and measure the plan
             before the last update (and extrapolation); see API.md, Early Stopping.
         return_n_iters: If True, also return number of iterations used
+        return_diagnostics: Append an FP64 check of the returned plan (O(nm) work, tiled).
         return_prelast: If True, also return pre-extrapolation potentials
         f_init: Initial f potential for warm-start (standard form, not shifted)
         g_init: Initial g potential for warm-start (standard form, not shifted)
@@ -574,6 +599,7 @@ def sinkhorn_flashstyle_symmetric(
         - lambda_y: weight for label cost (default 0.0)
         - Combined cost: C = lambda_x * ||x-y||² + lambda_y * W[label_x, label_y]
     """
+    _validate_inputs(x, y, a, b, n_iters, check_every, threshold)
     n, d = x.shape
     m = y.shape[0]
 
@@ -618,6 +644,9 @@ def sinkhorn_flashstyle_symmetric(
     if n_iters is not None:
         eps_list = list(eps_list)[:int(n_iters)]
 
+    for value in eps_list:
+        validate_positive(value, "eps_list entries")
+
     # Early stopping state (will be set after first iteration)
     prev_f = None
     prev_g = None
@@ -632,6 +661,7 @@ def sinkhorn_flashstyle_symmetric(
     y_f32 = y.float().contiguous()
     label_active = (label_x is not None and label_y is not None
                     and label_cost_matrix is not None and lambda_y != 0.0)
+    prepared_labels = (_prepare_labels(x, y, label_x, label_y, label_cost_matrix) if label_active else None)
     norm_scale = cost_scale * (lambda_x if label_active else 1.0)
     alpha = norm_scale * (x_f32 ** 2).sum(dim=1)
     beta = norm_scale * (y_f32 ** 2).sum(dim=1)
@@ -682,7 +712,7 @@ def sinkhorn_flashstyle_symmetric(
             cost_scale=cost_scale, alpha=1.0, damping_f=damp_f, damping_g=damp_g,
             allow_tf32=allow_tf32, use_exp2=use_exp2, autotune=autotune,
             label_x=label_x, label_y=label_y, label_cost_matrix=label_cost_matrix,
-            lambda_x=lambda_x, lambda_y=lambda_y,
+            lambda_x=lambda_x, lambda_y=lambda_y, _prepared_labels=prepared_labels,
         )
         # UNBALANCED OT CORRECTION for initial step (alpha=1.0)
         if damp_f < 1.0:
@@ -704,7 +734,7 @@ def sinkhorn_flashstyle_symmetric(
                 cost_scale=cost_scale, alpha=0.5, damping_f=damp_f, damping_g=damp_g,
                 allow_tf32=allow_tf32, use_exp2=use_exp2, autotune=autotune,
                 label_x=label_x, label_y=label_y, label_cost_matrix=label_cost_matrix,
-                lambda_x=lambda_x, lambda_y=lambda_y,
+                lambda_x=lambda_x, lambda_y=lambda_y, _prepared_labels=prepared_labels,
             )
             # UNBALANCED OT CORRECTION: The kernel incorrectly applies damping to the
             # shift term (α, β). The correct formula is: f̂ = damping*f_raw - α
@@ -761,7 +791,7 @@ def sinkhorn_flashstyle_symmetric(
                 cost_scale=cost_scale, alpha=1.0, damping_f=damp_f, damping_g=damp_g,
                 allow_tf32=allow_tf32, use_exp2=use_exp2, autotune=autotune,
                 label_x=label_x, label_y=label_y, label_cost_matrix=label_cost_matrix,
-                lambda_x=lambda_x, lambda_y=lambda_y,
+                lambda_x=lambda_x, lambda_y=lambda_y, _prepared_labels=prepared_labels,
             )
             # UNBALANCED OT CORRECTION: alpha=1.0 for final step
             if damp_f < 1.0:
@@ -933,11 +963,11 @@ def sinkhorn_flashstyle_symmetric(
     f = f_hat + alpha
     g = g_hat + beta
 
-    if return_prelast and last_extrapolation:
-        if return_n_iters:
-            return f, g, f_prelast, g_prelast, n_iters_used
-        return f, g, f_prelast, g_prelast
-
+    result = (f, g, f_prelast, g_prelast) if return_prelast and last_extrapolation else (f, g)
     if return_n_iters:
-        return f, g, n_iters_used
-    return f, g
+        result += (n_iters_used,)
+    if return_diagnostics:
+        stats = marginal_errors(x_f32, y_f32, a, b, f, g, eps_list[-1], cost_scale=cost_scale,
+                                labels=prepared_labels, lambda_x=lambda_x, lambda_y=lambda_y)
+        result += (dict(stats, updates=n_iters_used, last_extrapolation=last_extrapolation),)
+    return result

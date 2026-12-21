@@ -34,8 +34,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-#: ``kernels._common.log_weights`` maps a zero weight to this finite value.
-LOG_ZERO_SENTINEL = -100000.0
+#: ``kernels._common.log_weights`` maps zero mass to negative infinity.
+LOG_ZERO_SENTINEL = -torch.inf
 #: int32 CSR capacity for row pointers, column indices and block counts.
 CSR_INDEX_MAX = 2 ** 31 - 1
 #: A CSR is built only if its estimated size stays within this share of the free device memory.
@@ -66,6 +66,8 @@ def csr_preflight(nnz: int, N_B: int, M_B: int) -> None:
 def csr_memory_admission(nnz: int, N_B: int, M_B: int, device: torch.device,
                          bytes_per_entry: int = CSR_BYTES_PER_ENTRY) -> None:
     """Refuse a CSR whose estimated size exceeds the free (and reusable cached) device memory share."""
+    if device.type != "cuda":
+        return
     free, _ = torch.cuda.mem_get_info(device)
     available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
     estimate = bytes_per_entry * nnz + CSR_BYTES_PER_ROW * (N_B + M_B + 2)
@@ -183,7 +185,7 @@ def _fill_kernel(
 
 
 def block_log_mass(log_w: Tensor, n_blocks: int, B: int) -> Tensor:
-    """``log sum_{i in I} w_i`` per block; the sentinel contributes ``exp(-1e5) = 0``."""
+    """``log sum_{i in I} w_i`` per block; the sentinel contributes ``exp(-inf) = 0``."""
     return torch.logsumexp(log_w.view(n_blocks, B).float(), dim=1).contiguous()
 
 
@@ -270,6 +272,8 @@ def screen_fill(screen: dict, counts: Tensor, r0: int, r1: int) -> Tuple[Tensor,
 
 def csr_capacity(N_B: int, M_B: int, device: torch.device) -> int:
     """Largest entry count one CSR may have: int32 indices and the memory admission of :func:`csr_memory_admission`."""
+    if device.type != "cuda":
+        return
     free, _ = torch.cuda.mem_get_info(device)
     available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
     by_memory = (CSR_MEMORY_FRACTION * available - CSR_BYTES_PER_ROW * (N_B + M_B + 2)) // CSR_BYTES_PER_ENTRY
@@ -324,25 +328,7 @@ def csr_transpose(crow: Tensor, col: Tensor, N_B: int, M_B: int) -> Tuple[Tensor
     crow_t[1:] = col_counts.cumsum(dim=0)
 
     row_ids = torch.repeat_interleave(
-        torch.arange(N_B, device=device, dtype=torch.int32), (crow[1:] - crow[:-1]).long())
+        torch.arange(N_B, device=device, dtype=torch.int32), (crow[1:] - crow[:-1]).long(), output_size=nnz)
     # A stable sort by column keeps each column's rows in ascending order.
     order = torch.argsort(col.long(), stable=True)
-    sorted_cols = col[order]
-    sorted_rows = row_ids[order]
-    positions = (crow_t[sorted_cols.long()]
-                 + (torch.arange(nnz, device=device, dtype=torch.int32)
-                    - _group_start_indices(sorted_cols, device)))
-    col_t = torch.empty(nnz, dtype=torch.int32, device=device)
-    col_t[positions.long()] = sorted_rows
-    return crow_t, col_t
-
-
-def _group_start_indices(sorted_keys: Tensor, device: torch.device) -> Tensor:
-    """For each element of a sorted array, the index where its run of equal keys starts."""
-    n = sorted_keys.shape[0]
-    if n == 0:
-        return torch.empty(0, dtype=torch.int32, device=device)
-    changes = torch.ones(n, dtype=torch.bool, device=device)
-    changes[1:] = sorted_keys[1:] != sorted_keys[:-1]
-    index = torch.arange(n, dtype=torch.int32, device=device)
-    return torch.where(changes, index, torch.zeros_like(index)).cummax(dim=0).values
+    return crow_t, row_ids[order]

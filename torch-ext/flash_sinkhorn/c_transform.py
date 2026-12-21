@@ -79,6 +79,8 @@ def c_transform_fwd(
         raise ValueError(f"psi must have length {m}, got {psi.shape[0]}")
     if m == 0:
         raise ValueError("m must be > 0")
+    if n == 0 or d == 0:
+        raise ValueError("n and d must be > 0")
 
     # Device validation
     if not x.is_cuda:
@@ -91,6 +93,10 @@ def c_transform_fwd(
             "grad_y not supported for c_transform_fwd. "
             "Detach y or use a solver that supports grad_y."
         )
+
+    # Remove the common offset before rounding or expanding squared distances.
+    origin = 0.5 * x.float().mean(0) + 0.5 * y.float().mean(0)
+    x, y = x.float() - origin, y.float() - origin
 
     # Tensor cores round the inputs of each dot product to TF32 while the squared norms below are fp32. Rounding the
     # coordinates first makes both describe the same points; otherwise nearby sites trade points.

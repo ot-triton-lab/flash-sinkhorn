@@ -259,7 +259,8 @@ def test_adapter_eps_potentials_debias_and_warning(monkeypatch):
     """half_cost solves ||x - y||^2 at eps / s and scales the potentials by s; debias adds two solves."""
     calls = []
 
-    def fake(x, y, a, b, eps, tol):
+    def fake(x, y, a, b, eps, tol, *, restore_zero_weights):
+        assert restore_zero_weights == loss.potentials
         calls.append((len(x), len(y), eps, tol))
         info = MultiscaleInfo(accepted=len(calls) != 3, stop="accepted", B=64, t=0, coarse_cells=(1, 1),
                               schedule_entries=1,
@@ -279,6 +280,10 @@ def test_adapter_eps_potentials_debias_and_warning(monkeypatch):
     loss = SamplesLoss("sinkhorn", blur=0.1, backend="multiscale", debias=True)
     with pytest.warns(RuntimeWarning, match="1 solve"):
         cost = loss(x, y)
+    assert not loss.last_multiscale_info.accepted
+    assert not loss.last_multiscale_result.all_accepted
+    assert loss.last_multiscale_result.xy.accepted and loss.last_multiscale_result.xx.accepted
+    assert not loss.last_multiscale_result.yy.accepted
     assert [c[:2] for c in calls] == [(256, 128), (256, 256), (128, 128)]
     assert float(cost) == pytest.approx(0.0, abs=1e-6)  # 3 - 3/2 - 3/2
 
@@ -557,7 +562,7 @@ def test_sampled_check_estimates_the_residual():
 
 @cuda
 def test_sampled_check_enlarges_when_inconclusive():
-    """Near tol the stage-one interval straddles it: stage two decides, stage one still ranks."""
+    """Near tol the second screening stage can request independent confirmation."""
     n, eps = 2**14, 1e-2
     x, y, a = clustered(n, 16), clustered(n, 17), uniform_weights(n)
     xp, yp, f, g, _ = solve(x, y, a, a, eps)
@@ -568,7 +573,9 @@ def test_sampled_check_enlarges_when_inconclusive():
     assert enlarged and len(check._stages[8192][0].idx) == 8192
     for e in enlarged:
         assert e["final"] is not e["first"] and e["rank"] == e["first"]["score"]
-        assert e["accepted"] == (e["final"]["score"] <= TOL)
+        screened = e["final"]["score"] <= TOL
+        assert (e["confirmation"] is not None) == screened
+        assert e["accepted"] == (screened and e["confirmation"]["accepted"])
 
 
 @cuda

@@ -18,6 +18,8 @@ import torch.testing
 from flash_sinkhorn.c_transform import c_transform_fwd, c_transform_cost
 from flash_sinkhorn.multiscale._preprocess import round_to_tf32
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
 
 # =============================================================================
 # Helpers
@@ -284,7 +286,9 @@ def test_tf32_matches_float64_on_the_rounded_points():
 
     c_values, idx = c_transform_fwd(x, y, psi, cost_scale=0.5, allow_tf32=True)
 
-    vals = 0.5 * torch.cdist(round_to_tf32(x).double(), round_to_tf32(y).double()) ** 2 - psi.double()
+    origin = 0.5 * x.mean(0) + 0.5 * y.mean(0)
+    xr, yr = round_to_tf32(x - origin), round_to_tf32(y - origin)
+    vals = 0.5 * torch.cdist(xr.double(), yr.double()) ** 2 - psi.double()
     best, second = vals.topk(2, dim=1, largest=False).values.unbind(dim=1)
     resolvable = second - best > 1e-6  # leave out near-ties that fp32 cannot order
     assert torch.equal(idx[resolvable], vals.argmin(dim=1)[resolvable])

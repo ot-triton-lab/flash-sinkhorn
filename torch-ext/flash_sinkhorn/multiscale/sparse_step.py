@@ -11,6 +11,8 @@ A block row of zero weight carries no mass: it keeps its incoming potential inst
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 import triton
 import triton.language as tl
@@ -117,7 +119,7 @@ def dense_lse_rows(x, y, g_hat, log_w, eps, damping, *, cost_scale=1.0,
 
 
 def _half_step(x, y, g_hat, log_w, eps, damping, crow, col, *, block, cost_scale,
-               allow_tf32, use_exp2, live=None, held=None):
+               allow_tf32, use_exp2, live=None, held=None, meter=None):
     """Sparse half-step; rows of empty block rows are replaced by the dense result, except those of
     empty block rows that are not ``live`` (zero weight), which take ``held`` (their incoming values)."""
     out = blocksparse_lse_fused(
@@ -133,16 +135,17 @@ def _half_step(x, y, g_hat, log_w, eps, damping, crow, col, *, block, cost_scale
     offsets = torch.arange(block, device=x.device)
     for first in range(0, len(empty), blocks_per_chunk):
         idx = (empty[first:first + blocks_per_chunk][:, None] * block + offsets[None, :]).flatten()
-        out[idx] = dense_lse_rows(
-            x[idx].contiguous(), y, g_hat, log_w, eps, damping,
-            cost_scale=cost_scale, allow_tf32=allow_tf32, use_exp2=use_exp2)
+        with meter.measure("repair", x.device) if meter is not None else nullcontext():
+            out[idx] = dense_lse_rows(
+                x[idx].contiguous(), y, g_hat, log_w, eps, damping,
+                cost_scale=cost_scale, allow_tf32=allow_tf32, use_exp2=use_exp2)
     return out
 
 
 @torch.no_grad()
 def sparse_symmetric_step(
     x, y, f_hat, g_hat, log_a, log_b, eps, crow, col, crow_t, col_t, *,
-    block, alpha=.5, cost_scale=1.0, allow_tf32=True, use_exp2=True,
+    block, alpha=.5, cost_scale=1.0, allow_tf32=True, use_exp2=True, meter=None,
 ):
     """One symmetric update of both shifted potentials on a block mask.
 
@@ -160,7 +163,7 @@ def sparse_symmetric_step(
     Returns:
         ``((1 - alpha) f_hat + alpha f_new, (1 - alpha) g_hat + alpha g_new)``.
     """
-    common = dict(block=block, cost_scale=cost_scale, allow_tf32=allow_tf32, use_exp2=use_exp2)
+    common = dict(block=block, meter=meter, cost_scale=cost_scale, allow_tf32=allow_tf32, use_exp2=use_exp2)
     live_x = block_log_mass(log_a, len(crow) - 1, block) > LOG_ZERO_SENTINEL / 2
     live_y = block_log_mass(log_b, len(crow_t) - 1, block) > LOG_ZERO_SENTINEL / 2
     f_new = _half_step(x, y, g_hat, log_b, eps, 1., crow, col, live=live_x, held=f_hat, **common)
