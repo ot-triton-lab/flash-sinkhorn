@@ -258,3 +258,16 @@ def test_marginal_rule_rejects_invalid_weights():
     a[0] = -a[0]
     with pytest.raises(ValueError, match="nonnegative weights a"):
         _alternating(x, y, a, b, 2, threshold=1e-3, stop_mode="marginal_l1")
+
+
+@pytest.mark.parametrize("a,b", [([1., 0.], [1.]), ([1.], [0., 1.]), ([0., 1.], [1., 0.])])
+def test_ott_potential_changes_ignore_zero_mass(a, b):
+    a, b = (torch.tensor(w, device="cuda") for w in (a, b))
+    x, y = a.new_zeros(len(a), 1), b.new_zeros(len(b), 1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        f, g, used = _alternating(x, y, a, b, 8, ott_convention=True, return_n_iters=True,
+                                  check_every=1, threshold=1e-5)
+    assert used == 1
+    assert torch.isneginf(f[a == 0]).all() and torch.isneginf(g[b == 0]).all()
+    assert (f[a > 0] == 0).all() and (g[b > 0] == 0).all()

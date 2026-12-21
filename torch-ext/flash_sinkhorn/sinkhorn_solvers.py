@@ -95,6 +95,12 @@ def _check_marginal_inputs(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b:
             RuntimeWarning, stacklevel=3)
 
 
+def _potential_change(weights, before, after):
+    """Maximum change on the support. Inactive OTT potentials can be -inf."""
+    inactive = weights == 0
+    return (after.masked_fill(inactive, 0.) - before.masked_fill(inactive, 0.)).abs().amax()
+
+
 def _marginal_residual(weights: torch.Tensor, before: torch.Tensor, after: torch.Tensor, eps: float,
                        stop_mode: str) -> torch.Tensor:
     """Residual of one marginal from a single c-transform, with no extra c-transform launch.
@@ -393,9 +399,9 @@ def sinkhorn_flashstyle_alternating(
                         converged = True
                         break
                     continue
-                f_change = (f_hat[:_no] - prev_f_hat[:_no]).abs().max().item()
-                g_change = (g_hat[:_mo] - prev_g_hat[:_mo]).abs().max().item()
-                if max(f_change, g_change) < threshold:
+                f_change = _potential_change(a[:_no], prev_f_hat[:_no], f_hat[:_no])
+                g_change = _potential_change(b[:_mo], prev_g_hat[:_mo], g_hat[:_mo])
+                if torch.maximum(f_change, g_change).item() < threshold:
                     converged = True
                     break
                 prev_f_hat.copy_(f_hat)
@@ -453,9 +459,9 @@ def sinkhorn_flashstyle_alternating(
                         converged = True
                         break
                     continue
-                f_change = (f_hat[:_no] - prev_f_hat[:_no]).abs().max().item()
-                g_change = (g_hat[:_mo] - prev_g_hat[:_mo]).abs().max().item()
-                if max(f_change, g_change) < threshold:
+                f_change = _potential_change(a[:_no], prev_f_hat[:_no], f_hat[:_no])
+                g_change = _potential_change(b[:_mo], prev_g_hat[:_mo], g_hat[:_mo])
+                if torch.maximum(f_change, g_change).item() < threshold:
                     converged = True
                     break
                 prev_f_hat.copy_(f_hat)
@@ -769,9 +775,9 @@ def sinkhorn_flashstyle_symmetric(
                     checked = True
                     _no = n_orig if n_orig is not None else len(f_hat)
                     _mo = m_orig if m_orig is not None else len(g_hat)
-                    f_change = (f_hat[:_no] - prev_f[:_no]).abs().max().item()
-                    g_change = (g_hat[:_mo] - prev_g[:_mo]).abs().max().item()
-                    if max(f_change, g_change) < threshold:
+                    f_change = _potential_change(a[:_no], prev_f[:_no], f_hat[:_no])
+                    g_change = _potential_change(b[:_mo], prev_g[:_mo], g_hat[:_mo])
+                    if torch.maximum(f_change, g_change).item() < threshold:
                         converged = True
                         break
                     prev_f.copy_(f_hat)
@@ -911,9 +917,9 @@ def sinkhorn_flashstyle_symmetric(
                     checked = True
                     _no = n_orig if n_orig is not None else len(f_hat)
                     _mo = m_orig if m_orig is not None else len(g_hat)
-                    f_change = (f_hat[:_no] - prev_f[:_no]).abs().max().item()
-                    g_change = (g_hat[:_mo] - prev_g[:_mo]).abs().max().item()
-                    if max(f_change, g_change) < threshold:
+                    f_change = _potential_change(a[:_no], prev_f[:_no], f_hat[:_no])
+                    g_change = _potential_change(b[:_mo], prev_g[:_mo], g_hat[:_mo])
+                    if torch.maximum(f_change, g_change).item() < threshold:
                         converged = True
                         break
                     prev_f.copy_(f_hat)
