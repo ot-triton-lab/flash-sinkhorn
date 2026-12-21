@@ -206,3 +206,80 @@ def test_preconditioning_ignores_zero_mass_support(mode, tau2):
     )
     assert info.cg_converged, info
     torch.testing.assert_close(hp, pad(ref, (0, 0, 0, 29)), atol=3e-6, rtol=1e-5)
+
+
+@gpu
+def test_compat_schur_ignores_zero_source_mass():
+    from flash_sinkhorn.kernels.sinkhorn_triton_apply_fused_sqeuclid import fused_schur_matvec_sqeuclid
+
+    x = torch.zeros(2, 1, device="cuda")
+    a, b = x.new_tensor([1., 0.]), x.new_tensor([.25, .75])
+    z = x.new_tensor([1., 3.])
+    P = a[:, None] * b
+    out, piz = fused_schur_matvec_sqeuclid(x, x, a.log(), b.log(), z, a, b, eps=1.)
+    torch.testing.assert_close(piz, P @ z)
+    torch.testing.assert_close(out, b * z - P[:1].T @ (P[:1] @ z))
+
+
+@gpu
+@pytest.mark.parametrize("mode", ["batched", "eager", "compiled"])
+@pytest.mark.parametrize("warm", [False, True])
+def test_compat_cg_fp64_diagonals(mode, warm):
+    from flash_sinkhorn.kernels.sinkhorn_triton_cg_python_batched import (
+        compiled_cg_solve, python_batched_cg_solve,
+    )
+
+    x = torch.zeros(2, 1, device="cuda")
+    a, b = x.new_tensor([.5, .5]), x.new_tensor([.25, .75])
+    diag_x, denom = a.double(), b.double() + .125
+    q = x.new_tensor([1., -.25]).double()
+    x0 = .1 * q if warm else None
+    solver = python_batched_cg_solve if mode == "batched" else compiled_cg_solve
+    options = {} if mode == "batched" else dict(use_compile=mode == "compiled")
+    z, info = solver(x, x, a.log(), b.log(), diag_x, denom, q, eps=1.,
+                     x0=x0, max_iter=5, rtol=1e-5, **options)
+    P = diag_x[:, None] * b.double()
+    S = denom.diag() - P.T @ (P / diag_x[:, None])
+    assert info.cg_converged and z.dtype == torch.float32
+    torch.testing.assert_close(z.double(), torch.linalg.solve(S, q), rtol=1e-5, atol=2e-6)
+
+
+def test_gauge_check_is_scale_invariant_under_cancellation():
+    from flash_sinkhorn.implicit_grad import _check_gauge
+
+    gen = torch.Generator().manual_seed(330)
+    v = 1000 * torch.randn(1024, generator=gen)
+    v -= v.mean()
+    assert v.double().sum().abs() > 1e-7
+    for scale in (1e-10, 1., 1e5):
+        _check_gauge(scale * v, torch.zeros(1))
+        with pytest.raises(ValueError, match="sum"):
+            _check_gauge(torch.tensor([scale]), torch.zeros(1))
+
+
+@pytest.mark.parametrize("backend", ["dense", pytest.param("streaming", marks=gpu)])
+@pytest.mark.parametrize("inactive", [1e20, float("inf")])
+def test_hvp_masks_inactive_points_before_arithmetic(backend, inactive):
+    device = "cuda" if backend == "streaming" else "cpu"
+    x = torch.tensor([[0.], [inactive]], device=device)
+    f = x.new_tensor([0., -torch.inf])
+    direction = x.new_tensor([[1.], [inactive]])
+    out, info = hvp_x_sqeuclid_from_potentials(
+        x, x, f, f, direction, eps=1., cg_backend=backend, autotune=False,
+    )
+    torch.testing.assert_close(out, x.new_tensor([[2.], [0.]]))
+    assert info.cg_converged
+
+
+@gpu
+@pytest.mark.parametrize("autotune", [False, True])
+def test_mat5_uses_every_feature_in_each_dot_product(autotune):
+    # A nonzero direction in every tile detects partial dot products even
+    # when every output column is written.
+    gen = torch.Generator(device="cuda").manual_seed(330)
+    x, y, v = [torch.randn(n, 257, device="cuda", generator=gen) * .05 for n in (13, 19, 13)]
+    result = mat5_sqeuclid(x, y, x.new_zeros(13), x.new_zeros(19), v, eps=1., autotune=autotune)
+    diff = x.double()[:, None] - y.double()
+    plan = (-diff.square().sum(2)).exp()
+    target = -4 * (plan * (v.double() @ y.double().T)) @ y.double()
+    assert (result.double() - target).norm() < 2e-5 * target.norm()

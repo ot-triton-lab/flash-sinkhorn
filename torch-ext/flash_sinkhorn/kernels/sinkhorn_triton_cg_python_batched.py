@@ -7,7 +7,7 @@ from typing import Optional, Tuple
 import torch
 
 from ..cg import CGInfo as PythonBatchedCgInfo
-from ._schur import TransportPlan, device_cg
+from ._schur import TransportPlan, device_cg, schur_diagonals
 
 
 def python_batched_cg_solve(
@@ -32,14 +32,11 @@ def python_batched_cg_solve(
     use_exp2: bool = True,
 ) -> Tuple[torch.Tensor, PythonBatchedCgInfo]:
     """Solve (D_y - P.T D_x^-1 P) z = rhs with weights already in f and g."""
-    plan = TransportPlan(x, y, f, g, eps=eps, cost_scale=cost_scale, x2=x2, y2=y2,
-                         allow_tf32=allow_tf32, use_exp2=use_exp2)
-
-    def matvec(v):
-        return denom * v - plan.coupling(v, diag_x)
-
-    return device_cg(matvec, rhs.float(), x0=x0, max_iter=max_iter,
-                     rtol=rtol, atol=atol, compile_steps=False)
+    return compiled_cg_solve(
+        x, y, f, g, diag_x, denom, rhs, eps=eps, x2=x2, y2=y2, x0=x0,
+        max_iter=max_iter, rtol=rtol, atol=atol, use_compile=False,
+        cost_scale=cost_scale, allow_tf32=allow_tf32, use_exp2=use_exp2,
+    )
 
 
 def compiled_cg_solve(
@@ -66,6 +63,9 @@ def compiled_cg_solve(
     """Solve (D_y - P.T D_x^-1 P) z = rhs with weights already in f and g."""
     plan = TransportPlan(x, y, f, g, eps=eps, cost_scale=cost_scale, x2=x2, y2=y2,
                          allow_tf32=allow_tf32, use_exp2=use_exp2)
+
+    diag_x, denom = schur_diagonals(diag_x, denom)
+    x0 = x0.float() if x0 is not None else None
 
     def matvec(v):
         return denom * v - plan.coupling(v, diag_x)

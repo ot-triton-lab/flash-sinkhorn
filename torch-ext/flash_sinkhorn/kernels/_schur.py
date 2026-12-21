@@ -34,15 +34,18 @@ class TransportPlan:
             raise ValueError("cost_scale must be finite and positive.")
         if not math.isfinite(eps) or eps <= 0:
             raise ValueError("eps must be finite and positive.")
-        self.x, self.y = x.float().contiguous(), y.float().contiguous()
         self.f, self.g = f.float().contiguous(), g.float().contiguous()
         # Zero-weight points are represented by -inf in the OTT convention.
         self.active_x, self.active_y = ~torch.isneginf(self.f), ~torch.isneginf(self.g)
         self.eps, self.cost_scale = float(eps), float(cost_scale)
-        self.x2 = self.x.square().sum(1) if x2 is None else x2.float()
-        self.y2 = self.y.square().sum(1) if y2 is None else y2.float()
-        if self.x2.shape != self.f.shape or self.y2.shape != self.g.shape:
+        # Mask before multiplication. An inactive point can otherwise
+        # overflow a dot product, even though its eventual weight is zero.
+        self.x = x.float().masked_fill(~self.active_x[:, None], 0.)
+        self.y = y.float().masked_fill(~self.active_y[:, None], 0.)
+        if (x2 is not None and x2.shape != self.f.shape) or (y2 is not None and y2.shape != self.g.shape):
             raise ValueError("Expected one squared norm per point.")
+        self.x2 = self.x.square().sum(1) if x2 is None else x2.float().masked_fill(~self.active_x, 0.)
+        self.y2 = self.y.square().sum(1) if y2 is None else y2.float().masked_fill(~self.active_y, 0.)
         self.f_shift = self.f - cost_scale * self.x2
         self.g_shift = self.g - cost_scale * self.y2
         self.log_a, self.log_b = torch.zeros_like(self.f), torch.zeros_like(self.g)
@@ -79,6 +82,14 @@ class TransportPlan:
 
     def coupling(self, z, diag_x):
         return self.apply(self.apply(z, 1) / diag_x, 0)
+
+
+def schur_diagonals(diag_x, denom):
+    """Prepare FP32 diagonals once for callers that supply their own marginals."""
+    diag_x = diag_x.float()
+    # A massless row contributes zero. Use a unit pivot to avoid 0/0
+    # while leaving every positive diagonal unchanged.
+    return diag_x.masked_fill(diag_x == 0, 1.), denom.float()
 
 
 def _cg_steps(matvec, count, tol_sq, x, r, p, rr, active, iters, failure):

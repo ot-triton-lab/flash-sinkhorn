@@ -33,6 +33,15 @@ class ImplicitGradInfo:
     cg_residual: float
 
 
+def _check_gauge(grad_f, grad_g):
+    """Allow FP32 roundoff when signed upstream values nearly cancel."""
+    f, g = grad_f.double(), grad_g.double()
+    mismatch = (f.sum() - g.sum()).abs()
+    scale = f.abs().sum() + g.abs().sum()
+    if not (torch.isfinite(scale) & (mismatch <= 8 * torch.finfo(torch.float32).eps * scale)):
+        raise ValueError("Balanced implicit differentiation requires sum(grad_f) == sum(grad_g).")
+
+
 def implicit_grad_x_from_potentials(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -125,8 +134,8 @@ def implicit_grad_x_from_potentials(
     # a specified gauge for the balanced dual potentials.
     if grad_f.shape != (n,) or grad_g.shape != (m,):
         raise ValueError("Provide one upstream derivative per potential.")
-    if not torch.isclose(grad_f.double().sum(), grad_g.double().sum(), atol=1e-7):
-        raise ValueError("Balanced implicit differentiation requires sum(grad_f) == sum(grad_g).")
+    _check_gauge(grad_f, grad_g)
+    grad_f, grad_g = grad_f.float(), grad_g.float()
 
     def apply_P(vec_m: torch.Tensor) -> torch.Tensor:
         """Compute P @ vec using FlashStyle (row reduction)."""
@@ -186,6 +195,10 @@ def implicit_grad_x_from_potentials(
 
     # Compute RHS for Schur complement
     rhs = grad_g - apply_PT(grad_f / r)  # grad_g - P^T @ (grad_f / r)
+
+    # Gauge invariance makes the exact Schur RHS sum to zero. Remove
+    # rounding error along this constant mode before the damped solve.
+    rhs = rhs - rhs.mean()
 
     # Diagonal for Schur complement
     diag_schur = (c + eps_f * tau2) / eps_f

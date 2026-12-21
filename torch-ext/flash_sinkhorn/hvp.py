@@ -262,7 +262,7 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
         raise ValueError("A must have the shape and device of x.")
     if cg_x0 is not None and (cg_x0.shape != (len(y),) or cg_x0.device != x.device):
         raise ValueError("cg_x0 must have one entry per target on the input device.")
-    A = A.float()
+    A = A.float().masked_fill(~plan.active_x[:, None], 0.)
     a_hat = plan.apply(torch.ones_like(plan.g), 1)
     b_hat = plan.apply(torch.ones_like(plan.f), 0)
     is_balanced = rho_x is None and rho_y is None

@@ -6,7 +6,7 @@ from typing import Optional, Tuple
 
 import torch
 
-from ._schur import TransportPlan
+from ._schur import TransportPlan, schur_diagonals
 
 
 def fused_schur_matvec_sqeuclid(
@@ -41,6 +41,8 @@ def fused_schur_matvec_sqeuclid(
         allow_tf32=allow_tf32, use_exp2=use_exp2, block_m=block_m, block_n=block_n,
         block_k=block_k, num_warps=num_warps, num_stages=num_stages,
     )
+    diag_x, denom = schur_diagonals(diag_x, denom)
+    z = z.float()
     piz = plan.apply(z, 1)
     out = denom * z - plan.apply(piz / diag_x, 0)
     if piz_buffer is not None:
