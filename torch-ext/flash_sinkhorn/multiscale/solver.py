@@ -21,8 +21,8 @@ import torch
 import torch.nn.functional as F
 
 from . import check as C
-from .coarse import (CONTINUATION_BATCH, CONTINUATION_MAX_UPDATES, CONTINUATION_MIN_PROGRESS,
-                     CONTINUATION_SLOW_CHECKS, coarse_state, coarse_updates, continue_coarse, lift)
+from .coarse import (CONTINUATION_MAX_UPDATES, CONTINUATION_THRESHOLD_CHECKS, CONTINUATION_THRESHOLD_FRACTION,
+                     coarse_state, coarse_updates, continue_coarse, lift)
 from .fine import (MASK_TOL_DIVISOR, FineState, MaskTooLarge, UnstableMask, WorkBudget, WorkMeter, fine_step,
                    mask_delta_rel, physical_pair, warm_state)
 from .sparse_step import REPAIR_QUERY_CHUNK, dense_lse_rows
@@ -31,11 +31,11 @@ from .geometry import (INT32_OFFSET_LIMIT, PAD_K, annealing_schedule, block_summ
                        choose_cell_level, execution_geometry, joint_sort, prefix_counts)
 from ._preprocess import TF32_DROPPED_BITS, round_to_tf32
 
-# The fine stage stops by the coarse continuation's own stall rule, applied to the stage-one score.
-FINE_WINDOW = CONTINUATION_BATCH                # the score is compared every 64 ordinary updates;
-FINE_MIN_PROGRESS = CONTINUATION_MIN_PROGRESS   # a window that lowers it by less than 1% is slow,
-FINE_SLOW_WINDOWS = CONTINUATION_SLOW_CHECKS    # three slow windows in a row stop the stage,
-FINE_CEILING = CONTINUATION_MAX_UPDATES         # which never runs more than 2048 updates.
+# Fine progress uses the sampled point score independently of coarse D.
+FINE_WINDOW = 64
+FINE_MIN_PROGRESS = 0.01
+FINE_SLOW_WINDOWS = 3
+FINE_CEILING = 8192
 FIXED_PREVIEW = 128  # an unaveraged candidate is always tried at update 128, whatever its score
 UNSTABLE_NONFINITE_CHECKS = 2  # two fine-stage checks in a row without a finite score stop it as unstable,
                                # as does a mask whose empty block rows cost too much to repair (fine.REPAIR_COST_RATIO)
@@ -85,6 +85,9 @@ class MultiscaleInfo:
     fine_work: int = 0  # point pairs charged, each before its launch: refinement attempts, half-steps, repairs,
                         # dense updates (autotuning is not charged)
     envelope: Optional[Envelope] = None  # the problem against the warning thresholds (API.md, Limits)
+    continuation_stop: str = ""  # target, flat, cap or invalid. Empty if an earlier lift passed.
+    continuation_D: Optional[float] = None  # final coarse statistic, when valid
+    continuation_cap: int = 0  # zero when no continuation was needed
 
 
 @dataclass(frozen=True)
@@ -279,7 +282,8 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
     records: List[dict] = []
     tiles: List[Tuple[int, int, int]] = []
     best: Optional[tuple] = None  # (rank, pair, kind, step, candidate)
-    counts = dict(continuation=0, fine=0, previews=0)
+    counts = dict(fine=0, previews=0)
+    extra, continuation_stop, continuation_D = 0, "", None
     meter = WorkMeter(WORK_PER_POINT * (n + m) / 2, profile_stages=profile_stages)
 
     def evaluate(kind: str, step: int, pair_fn: Callable):
@@ -313,11 +317,19 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
             detail = "; ".join([detail] + (env.reasons or [f"below the warning thresholds (coarse cells "
                                                             f"{env.cell_blurs:.3g} blurs wide, ulp(|x|^2)/eps "
                                                             f"{env.ulp_over_eps:.2g})"]))
+            if continuation_stop in ("flat", "cap"):
+                detail += (f". Coarse continuation stopped ({continuation_stop}) with D = {continuation_D:.3g}. "
+                           f"Target D <= {CONTINUATION_THRESHOLD_FRACTION * tol:.3g} on "
+                           f"{CONTINUATION_THRESHOLD_CHECKS} consecutive checks")
+            elif continuation_stop == "invalid":
+                detail += ". Invalid coarse statistic. Discarded the continuation updates"
         info = MultiscaleInfo(accepted=accepted, stop=stop, detail=detail, fine_work=meter.spent,
                               envelope=env, B=B, t=t,
                               coarse_cells=(len(cells_x.mass), len(cells_y.mass)),
                               schedule_entries=len(prefix) + len(tail),
-                              continuation_updates=counts["continuation"], fine_updates=counts["fine"],
+                              continuation_updates=extra, continuation_stop=continuation_stop,
+                              continuation_D=continuation_D, fine_updates=counts["fine"],
+                              continuation_cap=CONTINUATION_MAX_UPDATES if continuation_stop else 0,
                               terminal_previews=counts["previews"], returned=kind, returned_step=step,
                               checks=records, tiles=tiles, zero_weight_pairs=zero_pairs,
                               zero_weight_seconds=zero_seconds, coarse_seconds=elapsed,
@@ -340,11 +352,10 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
     if entry["accepted"]:
         return finish(tail_pair, accepted=True, kind="lift", step=0)
 
-    # Continue at eps until the coarse updates stall, then lift and check.
-    continued, committed, extra = continue_coarse(state, eps, tol)
+    # A coarse exit still needs a point-level check. Invalid batches keep the tail lift.
+    continued, committed, extra, continuation_stop, continuation_D = continue_coarse(state, eps, tol)
     fine_pair = tail_pair
     if committed:
-        counts["continuation"] = extra
         fine_pair, entry = evaluate("lift", 0, lambda: lift(geo, continued, eps))
         if entry["accepted"]:
             return finish(fine_pair, accepted=True, kind="lift", step=0)

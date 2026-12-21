@@ -864,7 +864,7 @@ def _mocked_fine_stage(monkeypatch, score, accept=lambda kind, h: False, termina
     ("flat", lambda h: 0.5, "stalled", 256),                          # first window, then three slow ones
     ("nonfinite first window", lambda h: None if h == 64 else 0.5, "stalled", 192),  # its preview is finite
     ("slow, one fast window, slow", lambda h: 0.5 if h < 256 else 0.49, "stalled", 448),
-    ("2% per window", lambda h: 0.5 * 0.98 ** (h / 64), "ceiling", 2048),
+    ("2% per window", lambda h: 0.5 * 0.98 ** (h / 64), "ceiling", 8192),
 ])
 def test_fine_stage_stop_rules(monkeypatch, name, score, stop, updates):
     info, windows, previews = _mocked_fine_stage(monkeypatch, score, terminal_score=lambda h: 0.5)
@@ -981,8 +981,9 @@ def test_check_schedule_rules():
     assert [solver._next_check(h, 128, 16) for h in (0, 1, 2, 16, 120, 128)] == [1, 2, 16, 32, 128, 128]
     assert solver._next_check(20, 128, 4) == 24 and solver._next_check(30, 128, 4) == 32
     assert solver._preview_due(2, 128, far, TOL) and solver._preview_due(128, 128, far, TOL)
-    assert solver._preview_due(solver.FIXED_PREVIEW, 2048, far, TOL) and solver._preview_due(2048, 2048, far, TOL)
-    assert not solver._preview_due(192, 2048, far, TOL)
+    assert solver._preview_due(solver.FIXED_PREVIEW, solver.FINE_CEILING, far, TOL)
+    assert solver._preview_due(8192, solver.FINE_CEILING, far, TOL)
+    assert not solver._preview_due(192, solver.FINE_CEILING, far, TOL)
     assert solver._preview_due(32, 128, entry(TOL), TOL) and not solver._preview_due(32, 128, far, TOL)
     assert not solver._preview_due(3, 128, entry(TOL), TOL) and not solver._preview_due(1, 128, entry(TOL), TOL)
 
@@ -993,18 +994,69 @@ def _continue(monkeypatch, statistics):
         def __init__(self, updates):
             self.updates = updates
     values = iter(statistics)
+
+    def statistic(before, after, eps):
+        # D_c uses the final adjacent pair in each batch.
+        assert after.updates == before.updates + 1 and after.updates % 64 == 0
+        return next(values)
+
     monkeypatch.setattr(coarse, "coarse_updates", lambda s, schedule, alpha=0.5: State(s.updates + len(schedule)))
-    monkeypatch.setattr(coarse, "stall_statistic", lambda before, after, eps: next(values))
+    monkeypatch.setattr(coarse, "stall_statistic", statistic)
     return coarse.continue_coarse(State(0), 1e-2, TOL)
 
 
-def test_continuation_stop_rules(monkeypatch):
-    batch = coarse.CONTINUATION_BATCH
-    state, committed, steps = _continue(monkeypatch, [1.0, 0.5, 0.2 * TOL, 0.4 * TOL])
-    assert committed and steps == state.updates == 4 * batch      # two batches at or below tol / 2
-    state, committed, steps = _continue(monkeypatch, [1.0, 0.999, 0.998, 0.997])
-    assert committed and steps == 4 * batch                        # three batches under 1% progress
-    state, committed, steps = _continue(monkeypatch, [1.0, None])
-    assert not committed and state.updates == 0                    # invalid statistic: nothing is kept
-    state, committed, steps = _continue(monkeypatch, [1.0 / (k + 1) for k in range(64)])
-    assert committed and steps == coarse.CONTINUATION_MAX_UPDATES  # the budget
+@pytest.mark.parametrize("statistics, stop", [
+    ([1., TOL / 2, TOL / 2], "target"),
+    ([TOL / 2, TOL, TOL / 2, TOL / 2], "target"),  # a miss resets the target streak
+    ([.1, .1, .1, .1], "flat"),
+    ([1., .999, .998, .997, .997, .998, .999], "flat"),
+    ([1., 1., 1., .999, .999, .999, .999], "flat"),  # any decrease resets the flat streak
+    ([.01, .02, .03, .04], "flat"),
+    ([1.] + [.999 ** k for k in range(1, 33)] + [TOL / 2, TOL / 3], "target"),
+])
+def test_continuation_stop_rules(monkeypatch, statistics, stop):
+    state, committed, steps, reason, last = _continue(monkeypatch, statistics)
+    assert committed and reason == stop and last == statistics[-1]
+    assert steps == state.updates == 64 * len(statistics)
+
+
+@pytest.mark.parametrize("hits, expected", [(0, "cap"), (1, "cap"), (2, "target")])
+def test_continuation_target_at_budget(monkeypatch, hits, expected):
+    # A single below-target measurement at the cap is insufficient.
+    stats = [.999 ** k for k in range(1024 - hits)] + [TOL / 2] * hits
+    state, committed, steps, reason, last = _continue(monkeypatch, stats)
+    assert committed and reason == expected and last == stats[-1]
+    assert steps == state.updates == 65_536
+
+
+@pytest.mark.parametrize("bad", [None, math.nan, math.inf])
+def test_invalid_continuation_rolls_back_but_counts_work(monkeypatch, bad):
+    state, committed, steps, stop, last = _continue(monkeypatch, [1., bad])
+    assert not committed and state.updates == 0 and steps == 128
+    assert stop == "invalid" and last is None
+
+
+@cuda
+def test_continuation_diagnostics_on_early_return(monkeypatch):
+    info, _, _ = _mocked_fine_stage(monkeypatch, lambda h: 0., accept=lambda kind, h: True)
+    assert info.accepted and info.continuation_updates == info.continuation_cap == 0
+    assert info.continuation_stop == "" and info.continuation_D is None
+
+
+@cuda
+@pytest.mark.parametrize("value, reason, steps", [(None, "invalid", 64), (.2, "flat", 256), (TOL / 2, "target", 128)])
+def test_coarse_stop_does_not_certify_point_accuracy(monkeypatch, value, reason, steps):
+    monkeypatch.setattr(coarse, "stall_statistic", lambda before, after, eps: value)
+    info, _, _ = _mocked_fine_stage(monkeypatch, lambda h: .5)
+    assert not info.accepted and info.stop == "stalled" and info.fine_updates == 256
+    assert info.continuation_stop == reason and info.continuation_D == value
+    assert info.continuation_updates == steps and info.continuation_cap == 65_536
+    assert sum(c["kind"] == "lift" for c in info.checks) == (2 if value is None else 3)
+
+
+def test_fine_stopping_is_independent_of_coarse_continuation():
+    assert solver.FINE_CEILING == 8192
+    assert solver.FINE_WINDOW == 64 and solver.FINE_SLOW_WINDOWS == 3
+    assert solver._window_slow(1., .995, False)
+    assert not solver._window_slow(1., .98, False)
+    assert solver.WORK_PER_POINT == 400_000_000

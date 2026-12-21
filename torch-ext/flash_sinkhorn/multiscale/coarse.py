@@ -16,13 +16,12 @@ from ..kernels._common import log_weights
 from ..kernels.sinkhorn_flashstyle_sqeuclid import flashsinkhorn_lse, flashsinkhorn_lse_fused
 from .geometry import Cells, pad_columns
 
-# Stall rule for coarse updates continued at the target epsilon.
+# Only the extra batches after both earlier lifts failed count toward this cap.
 CONTINUATION_BATCH = 64
-CONTINUATION_MAX_UPDATES = 2048
-CONTINUATION_MIN_PROGRESS = 0.01
-CONTINUATION_THRESHOLD_FRACTION = 0.5  # stop once D <= tau/2 ...
-CONTINUATION_THRESHOLD_CHECKS = 2      # ... on this many consecutive batches
-CONTINUATION_SLOW_CHECKS = 3           # or after this many consecutive slow batches
+CONTINUATION_MAX_UPDATES = 65_536
+CONTINUATION_THRESHOLD_FRACTION = 0.5
+CONTINUATION_THRESHOLD_CHECKS = 2
+CONTINUATION_FLAT_CHECKS = 3
 
 # Fixed launch of the lift (no autotuning on this rectangular shape).
 LIFT_LAUNCH = dict(autotune=False, block_m=128, block_n=128, block_k=16, num_warps=4, num_stages=2)
@@ -109,26 +108,27 @@ def stall_statistic(before: CoarseState, after: CoarseState, eps: float) -> Opti
 
 
 @torch.no_grad()
-def continue_coarse(state: CoarseState, eps: float, tau: float) -> Tuple[CoarseState, bool, int]:
-    """Extra averaged updates at eps in batches until D stalls; returns (state, committed, updates).
+def continue_coarse(state: CoarseState, eps: float, tau: float) -> Tuple[CoarseState, bool, int, str, Optional[float]]:
+    """Return the state, whether to lift it, attempted updates, stop reason and final D.
 
-    An invalid statistic discards the extra batches and returns the incoming state uncommitted.
+    Compare the last single-update statistic from consecutive batches. A small
+    decrease still counts as progress. A failed statistic rolls the state back
+    to the start of continuation, while retaining its work count.
     """
     threshold = CONTINUATION_THRESHOLD_FRACTION * tau
     current, previous = state, None
-    threshold_streak = slow_streak = steps = 0
-    while steps < CONTINUATION_MAX_UPDATES:
+    threshold_streak = flat_streak = 0
+    for steps in range(CONTINUATION_BATCH, CONTINUATION_MAX_UPDATES + 1, CONTINUATION_BATCH):
         before = coarse_updates(current, (eps,) * (CONTINUATION_BATCH - 1))
         after = coarse_updates(before, (eps,))
-        steps += CONTINUATION_BATCH
         D = stall_statistic(before, after, eps)
-        if D is None:
-            return state, False, steps
+        if D is None or not math.isfinite(D) or D < 0:
+            return state, False, steps, "invalid", None
         threshold_streak = threshold_streak + 1 if D <= threshold else 0
-        if previous is not None:
-            slow = previous == 0 or (previous - D) / previous < CONTINUATION_MIN_PROGRESS
-            slow_streak = slow_streak + 1 if slow else 0
+        flat_streak = flat_streak + 1 if previous is not None and D >= previous else 0
+        if threshold_streak >= CONTINUATION_THRESHOLD_CHECKS:
+            return after, True, steps, "target", D
+        if flat_streak >= CONTINUATION_FLAT_CHECKS:
+            return after, True, steps, "flat", D
         current, previous = after, D
-        if threshold_streak >= CONTINUATION_THRESHOLD_CHECKS or slow_streak >= CONTINUATION_SLOW_CHECKS:
-            break
-    return current, True, steps
+    return current, True, steps, "cap", previous

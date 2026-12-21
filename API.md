@@ -504,8 +504,25 @@ solves. It can be false even when the cross solve succeeded.
   square of the cell count. When no level within twice the budget is narrow enough, the finest
   level within the L2 budget is kept. Clouds smaller than about 8192 points per side are annealed
   on the points themselves; a GPU whose L2 budget holds no cell level is refused.
-- The fine stage stops once its sampled score has improved by less than 1% over three consecutive windows of 64
-  updates, or after 2048 updates. It stops as unstable when densely repairing a mask's empty block rows of
+- If the first two lifts fail their checks, the coarse solver continues at the target
+  epsilon in batches of 64 updates. At each batch end, it computes `D_c` from the
+  **last single update**. On each side it takes the mass-weighted mean of
+  `abs(2 * change_in_potential / eps)` and uses the larger of the two means.
+  Two consecutive checks at or below `tol / 2` stop the continuation. It also
+  stops after three consecutive comparisons with no decrease, or after 65,536
+  extra updates. Any decrease resets the flat counter. A valid coarse exit
+  triggers another lift and point-level check. Only the point-level checks can
+  establish `info.accepted`.
+- `info.continuation_stop` records `"target"`, `"flat"`, `"cap"` or `"invalid"`.
+  An invalid statistic discards the extra updates and keeps the previous lift.
+  `continuation_updates` counts all attempted extra updates, including discarded
+  work. `continuation_D` gives the last statistic or `None` if unavailable.
+  `continuation_cap` gives the extra-update limit. If an earlier lift passes,
+  the stop string is empty, the update count and cap are zero, and `continuation_D`
+  is `None`.
+- The fine stage stops after three consecutive 64-update windows in which the
+  sampled score improves by less than 1% per window, or after 8,192 updates.
+  It stops as unstable when densely repairing a mask's empty block rows of
   positive mass would cost more than one of the update's sparse half-steps, and when two checks in a row give no
   finite score. It stops on its budget before any refinement or update that would take its charged work past 4·10⁸
   point pairs per point, (n + m)/2 points, previews and retries included (`info.fine_work` is the work charged;
