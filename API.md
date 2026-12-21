@@ -216,16 +216,35 @@ They cannot enable double backward on FS2.
 | `hvp_tau2` | `float` | `1e-5` | Tikhonov regularization for HVP stability. |
 | `hvp_max_cg_iter` | `int` | `300` | Max CG iterations for HVP solve. |
 | `hvp_cg_rtol` | `float` | `1e-6` | Relative tolerance for CG. |
-| `hvp_cg_atol` | `float` | `1e-6` | Absolute tolerance after normalizing the Schur right-hand side to unit norm. |
-| `hvp_preconditioner` | `str` | `"none"` | Preconditioner: `"none"`, `"jacobi"`, `"neumann"`. |
+| `hvp_cg_atol` | `float` | `1e-6` | Absolute tolerance on the normalized Schur system after projection, when applicable. |
+| `hvp_preconditioner` | `str` | `"auto"` | Automatic FP64 retry for difficult balanced solves. Choose `"none"`, `"jacobi"` or `"neumann"` for FP32 only. |
+
+With `"auto"`, the FP64 retry is available for balanced streaming HVPs with positive
+`hvp_tau2`, more than 32 iterations in the budget and at most 64 tiles per sweep
+(`ceil(n / 256) * ceil(m / 4096) <= 64`). Larger problems and other ineligible calls
+keep the full iteration budget for unpreconditioned FP32.
+
+Eligible solves use the Schur diagonal as a preconditioner. They start in FP32 for up to
+64 steps or half the iteration budget, whichever is smaller. If the recomputed residual
+misses the target, the remaining budget goes to an FP64 retry. This pass evaluates the
+plan products, right-hand side and HVP contraction in FP64 using the same coordinates and
+potentials. Even with `allow_tf32=True`, the retry uses FP64 dot products, so the resulting
+plan can differ from the FP32 phase.
+
+The retry checks the FP32 iterate against the FP64 system. It can reuse the iterate if
+it improves on the original starting residual and the change in projected residual
+between precisions is smaller than the FP32 residual itself. Otherwise it restarts
+from the original guess. The tolerance still uses the original guess evaluated in the
+final precision. The output stays FP32. A retry can be substantially slower. To disable
+it, set `hvp_preconditioner="none"` or `hvp_use_preconditioner=False`.
 
 Hessian-vector products (a double backward) are supported with respect to `x` for the raw OT cost, with `y` and the
 weights fixed, `debias=False` and no active label cost; the loss may enter a nonlinear function (`loss ** 2`, ...).
 A `y` that requires a gradient, `debias=True` or an active label cost raises `NotImplementedError`; second
 derivatives involving the weights, and third derivatives, are not supported and not all of them are caught. The
 product assumes converged potentials. For balanced problems `hvp_tau2` regularizes the linear solve and biases the
-product; relaxed marginals ignore it. If the conjugate gradients do not meet their tolerance on the true residual
-within `hvp_max_cg_iter`, a `RuntimeWarning` says so. Meeting it does not certify the product: ill-conditioned
+product. Relaxed marginals ignore it. A `RuntimeWarning` reports a missed tolerance on the
+recomputed residual of the system being solved, after projection for balanced problems. Meeting it does not certify the product: ill-conditioned
 balanced problems (weakly coupled clusters, wide clouds at small `eps`) can have large errors, and lowering
 `hvp_tau2` can make them worse.
 
@@ -341,10 +360,21 @@ matrix precision settings. Disable global CUDA matmul TF32 for strict FP32.
 The legacy selectors remain mutually exclusive. The old fused selector
 runs two ordered kernels to avoid a grid-wide spin barrier. Choose streaming
 or dense for Jacobi or Neumann PCG and residual restarts. The Schur solve
-uses the mean-zero subspace on active targets for balanced problems. `cg_residual` checks the
-original equation, `cg_relative_residual` divides it by the right-hand-side
-norm and `cg_tolerance` is the threshold in original units. A zero right-hand
-side takes zero iterations.
+uses the mean-zero subspace on active targets for balanced problems.
+
+- `cg_residual` and `cg_relative_residual` report the full equation's residual norm
+  and its ratio to the original right-hand-side norm.
+- `cg_initial_residual` is the starting residual norm after projecting the original
+  guess and residual onto the solved subspace. Compare it with `cg_projected_residual`,
+  the recomputed norm on the same subspace. Both can be zero even if `cg_residual` is positive.
+  `cg_discarded_residual` is the norm of the removed component. For relaxed systems
+  there is no projection and the discarded norm is zero.
+- `cg_tolerance` is the larger of `cg_atol` times the projected right-hand-side norm
+  and `cg_rtol` times the projected starting residual norm. The convergence check
+  uses `cg_projected_residual`. A balanced problem with a single active target has
+  a zero-dimensional solve, even if the raw equation contains rounding error.
+- `cg_iters` counts all iterations within the original budget. `cg_fp64_iters`
+  counts those spent on the optional retry. Residuals describe the final solve.
 
 ### Hessian-Vector Product (HVP)
 
@@ -378,8 +408,9 @@ costs = loss(x_batch, y_batch)  # Returns (B,) tensor
 loss = SamplesLoss(
     "sinkhorn",
     blur=0.1,
-    allow_tf32=False,  # Disable TF32 for strict FP32
-    use_exp2=True,     # Compute LSE with exp2/log2
+    allow_tf32=False,           # Disable TF32 dot products
+    hvp_preconditioner="none",  # Keep double backward in FP32
+    use_exp2=True,              # Compute LSE with exp2/log2
 )
 ```
 

@@ -66,10 +66,10 @@ def _center_coords(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.T
 def _round_to_tf32(t: torch.Tensor) -> torch.Tensor:
     """Round to nearest-even TF32 values with an identity autograd derivative.
 
-    Run after centring: subtracting the centroid produces new FP32 values.
-    Rounding makes the FP32 norms and TF32 dot products use the same coordinates;
-    FP32 arithmetic error remains. The detached displacement preserves first
-    derivatives and double backward. fp16/bf16 tensors need no further rounding.
+    Centring creates new FP32 coordinates even for FP16 and BF16 inputs.
+    Round those centred values so FP32 norms and TF32 dot products use the
+    same coordinates. FP32 arithmetic error remains. The detached displacement
+    preserves first derivatives and double backward.
     """
     from .multiscale._preprocess import round_to_tf32
 
@@ -390,7 +390,7 @@ class SamplesLoss(torch.nn.Module):
         hvp_cg_rtol: float = 1e-6,
         hvp_cg_atol: float = 1e-6,
         hvp_cg_stabilise_every: int = 0,
-        hvp_preconditioner: str = "none",
+        hvp_preconditioner: str = "auto",
         hvp_precond_terms: int = 3,
         hvp_use_preconditioner: bool = True,
         # OTDD label-augmented cost parameters

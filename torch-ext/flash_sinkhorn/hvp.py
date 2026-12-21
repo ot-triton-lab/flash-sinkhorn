@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Sequence, Tuple
 
 import torch
@@ -17,7 +17,7 @@ __all__ = [
 ]
 
 from .cg import CGInfo, conjugate_gradient
-from .kernels._schur import TransportPlan, device_cg
+from .kernels._schur import TiledFP64Plan, TransportPlan, device_cg
 from .kernels._common import log_weights
 # Import FlashSinkhorn for the solver (no longer using deprecated geomloss module)
 from .kernels.sinkhorn_flashstyle_sqeuclid import (
@@ -25,8 +25,22 @@ from .kernels.sinkhorn_flashstyle_sqeuclid import (
 )
 
 
+# Reserve at least half of the CG budget for a possible FP64 retry.
+_AUTO_FP32_STEPS = 64
+
+
 @dataclass(frozen=True)
 class HvpInfo:
+    """CG diagnostics in the units of the input equation.
+
+    For the balanced Schur solve the convergence test compares the projected
+    residual with cg_tolerance. cg_initial_residual is the projected
+    starting norm. cg_residual and cg_relative_residual still describe
+    the full equation. No projection is used for other systems.
+    cg_iters includes both phases when auto retries, and cg_fp64_iters
+    counts only the retry. Residuals refer to the final solve, which uses
+    FP64 plan products even with allow_tf32=True when a retry occurs.
+    """
     cg_converged: bool
     cg_iters: int
     cg_residual: float
@@ -36,6 +50,9 @@ class HvpInfo:
     diagnostic_msg: str = ""
     cg_relative_residual: float = 0.
     cg_tolerance: float = 0.
+    cg_projected_residual: float = 0.
+    cg_discarded_residual: float = 0.
+    cg_fp64_iters: int = 0
 
 
 def geomloss_to_ott_potentials(
@@ -172,7 +189,7 @@ def hvp_x_sqeuclid_from_potentials(
     cg_rtol: float = 1e-6,
     cg_atol: float = 1e-6,
     cg_stabilise_every: int = 0,
-    preconditioner: str = "none",
+    preconditioner: str = "auto",
     precond_terms: int = 3,
     use_preconditioner: bool = True,
     allow_tf32: bool = False,
@@ -218,6 +235,11 @@ def hvp_x_sqeuclid_from_potentials(
         Relative CG tolerance
     cg_atol : float
         Absolute tolerance for the unit-norm Schur right-hand side.
+    preconditioner : str
+        "auto" can use the Schur diagonal in FP32 and retry in tiled
+        FP64 for balanced, damped streaming systems when the
+        iteration budget exceeds 32 and each sweep needs at most 64 tiles
+        of 256 by 4096 pairs. "none", "jacobi" and "neumann" stay in FP32.
     cg_backend : str, optional
         "streaming", "batched", "compiled" or "dense". Dense materializes
         the plan in O(nm) memory. Legacy flags are mutually exclusive.
@@ -233,8 +255,10 @@ def hvp_x_sqeuclid_from_potentials(
     if backend not in ("streaming", "batched", "compiled", "dense"):
         raise ValueError("Unknown CG backend.")
     mode = str(preconditioner).lower() if use_preconditioner else "none"
-    if mode not in ("none", "jacobi", "neumann") or precond_terms < 0:
-        raise ValueError("Use none, jacobi or neumann with nonnegative precond_terms.")
+    if mode not in ("auto", "none", "jacobi", "neumann") or precond_terms < 0:
+        raise ValueError("Use auto, none, jacobi or neumann with nonnegative precond_terms.")
+    if mode == "auto" and (backend != "streaming" or rho_x is not None or rho_y is not None or tau2 == 0):
+        mode = "none"
     if backend in ("batched", "compiled") and (mode != "none" or cg_stabilise_every):
         raise ValueError("Preconditioning and residual restarts require streaming or dense CG.")
     if any(v is not None and (not math.isfinite(v) or v <= 0) for v in (rho_x, rho_y)):
@@ -255,14 +279,14 @@ def hvp_x_sqeuclid_from_potentials(
 
 def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol, cg_atol,
                    lambda_indef=1., return_components=False, cg_stabilise_every=0,
-                   mode="none", precond_terms=3, cg_x0=None):
+                   mode="none", precond_terms=3, cg_x0=None, previous_step=None):
     x, y = plan.x, plan.y
     eps_f, cost_scale = plan.eps, plan.cost_scale
     if A.shape != x.shape or A.device != x.device:
         raise ValueError("A must have the shape and device of x.")
     if cg_x0 is not None and (cg_x0.shape != (len(y),) or cg_x0.device != x.device):
         raise ValueError("cg_x0 must have one entry per target on the input device.")
-    A = A.float().masked_fill(~plan.active_x[:, None], 0.)
+    A = A.to(x.dtype).masked_fill(~plan.active_x[:, None], 0.)
     a_hat = plan.apply(torch.ones_like(plan.g), 1)
     b_hat = plan.apply(torch.ones_like(plan.f), 0)
     is_balanced = rho_x is None and rho_y is None
@@ -301,7 +325,20 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     def linear_op(v):
         return project(schur(project(v)))
 
+    if mode == "auto" and (max_cg_iter <= 32 or not TiledFP64Plan.within_auto_budget(len(x), len(y))):
+        mode = "none"
+
+    if mode in ("auto", "schur"):
+        # Invert the true Schur diagonal on the mean-zero subspace.
+        # The damping is a lower bound on the balanced diagonal.
+        diagonal = plan.schur_diagonal(diag_x, denom).clamp_min(eps_f * tau2)
+        inv = diagonal.reciprocal().masked_fill(~plan.active_y, 0.)
+        weights = inv / inv.sum().clamp_min(torch.finfo(inv.dtype).tiny)
+
     def precondition(v):
+        if mode in ("auto", "schur"):
+            t = v * inv
+            return t - weights * t.sum()
         # PCG on S with M^-1 = sum_k (D^-1 K)^k D^-1, K=P.T diag_x^-1 P.
         # Each term is symmetric. Jacobi is just the zeroth term.
         term = project(v) / denom
@@ -312,15 +349,29 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
                 result = result + term
         return project(result)
 
-    # Normalize the RHS and warm start together. Report the true residual
-    # in original units, including any error in the projected mode.
-    rhs_norm = rhs.norm()
-    scale = torch.where(rhs_norm > 0, rhs_norm, 1.)
+    # Apply the same projection to the solve, warm start and convergence
+    # test. With one active target the subspace is exactly zero-dimensional.
+    projected_rhs = project(rhs)
+    rhs_norm = projected_rhs.norm()
     norm = float(rhs_norm)
-    init_norm = norm if cg_x0 is None else float((rhs - schur(cg_x0.float())).norm())
-    x0 = None if cg_x0 is None else project(cg_x0.float()) / scale
-    options = dict(x0=x0, max_iter=max_cg_iter, rtol=cg_rtol, atol=cg_atol)
-    normalized_rhs = project(rhs) / scale
+    scale = torch.where(rhs_norm > 0, rhs_norm, 1.)
+    initial = None if cg_x0 is None else project(cg_x0.to(x.dtype))
+    init_norm = norm if initial is None else float(project(rhs - schur(initial)).norm())
+    tolerance = max(cg_atol * norm, cg_rtol * init_norm)
+    budget = min(_AUTO_FP32_STEPS, max_cg_iter // 2) if mode == "auto" else max_cg_iter
+    x0 = None if initial is None else initial / scale
+    options = dict(x0=x0, max_iter=budget, rtol=cg_rtol, atol=cg_atol)
+    if previous_step is not None and norm > 0:
+        # Re-evaluating sharply peaked plans in FP64 can change the system.
+        # Keep the FP32 iterate only when it improves the starting residual
+        # and the change in residual is smaller than the FP32 residual itself.
+        candidate, prior_error = previous_step
+        candidate = project(candidate.to(x.dtype))
+        checked = project(rhs - schur(candidate))
+        if bool((checked.norm() < init_norm) & ((checked - prior_error).norm() < prior_error.norm())):
+            # Keep the tolerance relative to the original user-provided start.
+            options.update(x0=candidate / scale, rtol=0., atol=tolerance / norm)
+    normalized_rhs = projected_rhs / scale
     if norm == 0.:
         u = torch.zeros_like(rhs)
         cg_info = CGInfo(True, 0, 0., init_norm)
@@ -332,9 +383,37 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
             stabilise_every=cg_stabilise_every, **options,
         )
     z2 = project(u) * scale
-    residual = float((rhs - schur(z2)).norm())
-    tolerance = max(cg_atol * norm, cg_rtol * init_norm)
-    relative = residual / norm if norm else (0. if residual == 0 else math.inf)
+    # Recompute in original units, after rescaling the returned solution.
+    # Keep the discarded component visible without asking CG to reduce it.
+    error = rhs - schur(z2)
+    if is_balanced:
+        projected_error = project(error)
+        residual, solved_residual, discarded, full_norm = torch.stack((
+            error.norm(), projected_error.norm(), (error - projected_error).norm(), rhs.norm(),
+        )).tolist()
+    else:
+        residual = solved_residual = float(error.norm())
+        discarded, full_norm = 0., norm
+    relative = residual / full_norm if full_norm else (0. if residual == 0 else math.inf)
+
+    confirmed = (not cg_info.breakdown and math.isfinite(residual) and math.isfinite(tolerance)
+                 and solved_residual <= tolerance)
+    if mode == "auto" and not confirmed:
+        # Rebuild both the RHS and the final contraction at the same higher
+        # precision. Refining only z leaves cancellation in the returned HVP.
+        # Avoid keeping every pairwise tile alive in an autograd graph.
+        # This explicit second derivative does not support another backward.
+        with torch.no_grad():
+            *products, refined = _hvp_from_plan(
+                TiledFP64Plan(plan), A, backend=backend, rho_x=rho_x, rho_y=rho_y, tau2=tau2,
+                max_cg_iter=max_cg_iter - cg_info.cg_iters, cg_atol=cg_atol, cg_rtol=cg_rtol,
+                lambda_indef=lambda_indef, return_components=return_components,
+                cg_stabilise_every=cg_stabilise_every, mode="schur", cg_x0=cg_x0,
+                previous_step=None if cg_info.breakdown else (z2, projected_error),
+            )
+        info = replace(refined, cg_iters=cg_info.cg_iters + refined.cg_iters,
+                       cg_fp64_iters=refined.cg_iters)
+        return (*(part.float() for part in products), info)
 
     vec2_z = plan.apply(z2, 1)
     z1 = y1 - vec2_z / diag_x
@@ -358,7 +437,9 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     indefinite_part = Mat2 + Mat3 + Mat4 + Mat5
 
     info = HvpInfo(
-        cg_converged=not cg_info.breakdown and math.isfinite(residual) and residual <= tolerance,
+        cg_converged=confirmed,
+        cg_projected_residual=solved_residual,
+        cg_discarded_residual=discarded,
         cg_iters=cg_info.cg_iters,
         cg_residual=residual,
         cg_initial_residual=init_norm,
@@ -395,7 +476,7 @@ def hvp_x_sqeuclid(
     cg_rtol: float = 1e-6,
     cg_atol: float = 1e-6,
     cg_stabilise_every: int = 0,
-    preconditioner: str = "none",
+    preconditioner: str = "auto",
     precond_terms: int = 3,
     use_preconditioner: bool = True,
     allow_tf32: bool = False,
@@ -593,6 +674,7 @@ def inverse_hvp_x_sqeuclid_from_potentials(
     z = z_flat.reshape(n, d)
     return z, HvpInfo(
         cg_converged=cg_info.cg_converged and not failed_inner,
+        cg_projected_residual=cg_info.cg_residual,
         cg_tolerance=max(outer_atol, outer_rtol * cg_info.cg_initial_residual),
         cg_relative_residual=(cg_info.cg_residual / cg_info.cg_initial_residual
                               if cg_info.cg_initial_residual else 0.),

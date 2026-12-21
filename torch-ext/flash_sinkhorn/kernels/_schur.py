@@ -74,6 +74,17 @@ class TransportPlan:
         return apply_plan_mat_flashstyle(*args, axis=axis, scale=scale, autotune=self.autotune,
                                          **self.options, **self.blocks)
 
+    def schur_diagonal(self, diag_x, denom):
+        # Squaring each OTT plan entry halves eps at fixed potentials.
+        if self.P is not None:
+            correction = self.P.square().T @ diag_x.reciprocal()
+        else:
+            correction = apply_plan_vec_flashstyle(
+                self.x, self.y, self.f_shift, self.g_shift, self.log_a, self.log_b,
+                diag_x.reciprocal(), axis=0, **dict(self.options, eps=self.eps / 2), **self.blocks,
+            )
+        return denom - correction
+
     def mat5(self, direction):
         if self.P is not None:
             return (-4 * self.cost_scale ** 2 / self.eps) * ((self.P * (direction @ self.y.T)) @ self.y)
@@ -144,3 +155,69 @@ def device_cg(matvec, rhs, *, x0=None, max_iter=100, rtol=1e-6, atol=1e-6, compi
     if not math.isfinite(residual):
         reason = "nonfinite residual"
     return x, CGInfo(not reason and residual <= tol, int(iters), residual, init, reason)
+
+
+class TiledFP64Plan:
+    """Re-evaluate the same OTT potentials in FP64 with bounded pairwise storage.
+
+    Only used by automatic recovery for balanced streaming HVPs. Each pass
+    keeps one row block. Large target clouds are tiled on both axes.
+    """
+    _ROWS = 256
+    _COLS = 4096
+    _MAX_AUTO_TILES = 64
+
+    @classmethod
+    def within_auto_budget(cls, n, m):
+        # Limit Python dispatches per sweep, including partial tiles.
+        rows = (n + cls._ROWS - 1) // cls._ROWS
+        cols = (m + cls._COLS - 1) // cls._COLS
+        return rows * cols <= cls._MAX_AUTO_TILES
+
+    def __init__(self, plan):
+        self.x, self.y = plan.x.double(), plan.y.double()
+        self.f, self.g = plan.f.double(), plan.g.double()
+        self.active_x, self.active_y = plan.active_x, plan.active_y
+        self.eps, self.cost_scale = plan.eps, plan.cost_scale
+        self.f_shift = self.f - self.cost_scale * self.x.square().sum(1)
+        self.g_shift = self.g - self.cost_scale * self.y.square().sum(1)
+
+    def tiles(self):
+        for row in range(0, len(self.x), self._ROWS):
+            i = slice(row, row + self._ROWS)
+            for col in range(0, len(self.y), self._COLS):
+                j = slice(col, col + self._COLS)
+                tile = self.x[i] @ self.y[j].T
+                tile.mul_(2 * self.cost_scale).add_(self.f_shift[i, None]).add_(self.g_shift[j])
+                yield i, j, tile.div_(self.eps).exp_()
+
+    def apply(self, v, axis, scale=None):
+        n = len(self.x) if axis == 1 else len(self.y)
+        out = self.x.new_zeros((n, *v.shape[1:]))
+        for i, j, tile in self.tiles():
+            if axis == 1:
+                out[i] += tile @ (v[j] if scale is None else v[j] * scale[j, None])
+            else:
+                out[j] += tile.T @ v[i]
+        return out
+
+    def coupling(self, z, diag_x):
+        if len(self.y) > self._COLS:
+            return self.apply(self.apply(z, 1) / diag_x, 0)
+        # Reuse the same tile for both products when it spans all columns.
+        out = torch.zeros_like(z)
+        for i, _, tile in self.tiles():
+            out += tile.T @ ((tile @ z) / diag_x[i])
+        return out
+
+    def schur_diagonal(self, diag_x, denom):
+        correction = torch.zeros_like(denom)
+        for i, j, tile in self.tiles():
+            correction[j] += (tile.square() / diag_x[i, None]).sum(0)
+        return denom - correction
+
+    def mat5(self, direction):
+        out = torch.zeros_like(direction)
+        for i, j, tile in self.tiles():
+            out[i] += (tile * (direction[i] @ self.y[j].T)) @ self.y[j]
+        return out * (-4 * self.cost_scale**2 / self.eps)

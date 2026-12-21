@@ -264,10 +264,12 @@ class _SinkhornGradFn(torch.autograd.Function):
                     num_stages=ctx.num_stages,
                 )
                 if not info.cg_converged:
-                    required = info.cg_tolerance
+                    residual_name = ("projected residual" if ctx.rho_x is None and ctx.rho_y is None
+                                     else "residual")
                     warnings.warn(
                         f"Hessian-vector product: conjugate gradients did not confirm convergence after "
-                        f"{info.cg_iters} iterations (residual {info.cg_residual:.3g}, required <= {required:.3g}), "
+                        f"{info.cg_iters} iterations ({residual_name} {info.cg_projected_residual:.3g}, "
+                        f"required <= {info.cg_tolerance:.3g}, full residual {info.cg_residual:.3g}), "
                         "so the product may be inaccurate. Raising hvp_max_cg_iter may help. For balanced OT a larger "
                         "hvp_tau2 can improve the conditioning but changes the product; relaxed marginals ignore it.",
                         RuntimeWarning,
