@@ -142,3 +142,39 @@ def test_invalid_vector_axis(axis):
     x = torch.zeros(1, 1)
     with pytest.raises(ValueError, match="axis"):
         apply_plan_vec_flashstyle(x, x, *([x[:, 0]] * 5), eps=1., axis=axis)
+
+
+def test_fp64_offset_subtracted_before_cast():
+    from flash_sinkhorn.samples_loss import _center_coords
+
+    x = torch.tensor([[1e8]], dtype=torch.float64)
+    y = x + 1.
+    a = torch.ones(1)
+    xc, yc = _center_coords(x, y, a, a, batched=False)
+    torch.testing.assert_close(yc - xc, torch.ones_like(xc))
+
+
+@gpu
+@pytest.mark.parametrize("backend", ["symmetric", "alternating"])
+def test_zero_weight_prefix_does_not_change_value_or_gradient(backend):
+    x = torch.zeros(257, 1, device="cuda", requires_grad=True)
+    y = torch.ones_like(x)
+    weights = x.new_zeros(len(x))
+    weights[-1] = 1.
+    loss = SamplesLoss(backend=backend, use_epsilon_scaling=False, eps=.5, n_iters=2,
+                       allow_tf32=False, autotune=False)
+    value = loss(weights, x, weights, y)
+    grad, = torch.autograd.grad(value, x)
+    torch.testing.assert_close(value, x.new_tensor(1.))
+    torch.testing.assert_close(grad[:, 0], -2 * weights)
+
+
+def test_zero_mass_outlier_preserves_joint_schedule():
+    from flash_sinkhorn.samples_loss import _center_coords
+
+    x = torch.tensor([[100.], [0.]])
+    y = torch.tensor([[0.], [1.]])
+    a, b = torch.tensor([0., 1.]), torch.tensor([.5, .5])
+    xc, yc = _center_coords(x, y, a, b, batched=False)
+    loss = SamplesLoss(debias=True, pad_to_multiple=32)
+    assert loss._eps_list_for_inputs(xc, yc, a, b) == loss._eps_list_for_inputs(xc[a > 0], yc)

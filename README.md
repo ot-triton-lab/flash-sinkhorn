@@ -47,7 +47,8 @@ divergence. For large balanced 3-D clouds, use `backend="multiscale"`; it curren
 and potentials, with no gradients. See the
 [multiscale notebook](https://github.com/ot-triton-lab/flash-sinkhorn/blob/main/examples/scale/plot_multiscale_3d.ipynb).
 
-By default, dense backends centre every input in FP32 and then round to TF32 before cost evaluation.
+By default, dense backends subtract the joint centroid before rounding to TF32 for cost evaluation.
+They preserve FP64 coordinates through centring when either cloud is FP64.
 FP32 arithmetic error remains. `truncate_tf32=None` follows `allow_tf32`; use `allow_tf32=False`
 for FP32 dot products without default coordinate rounding.
 

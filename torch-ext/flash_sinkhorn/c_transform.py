@@ -53,6 +53,7 @@ def c_transform_fwd(
         cost_scale: Cost scaling (1.0 for ||x-y||², 0.5 for ||x-y||²/2)
         allow_tf32: Use TF32 tensor cores. The coordinates are rounded to TF32
             before both the dot products and the squared norms are computed.
+            False accumulates squared coordinate differences directly in FP32.
         autotune: Enable kernel autotuning
         **kernel_kwargs: Passed to c_transform_kernel (block_m, block_n, etc.)
 
@@ -94,14 +95,30 @@ def c_transform_fwd(
             "Detach y or use a solver that supports grad_y."
         )
 
-    # Remove the common offset before rounding or expanding squared distances.
-    origin = 0.5 * x.float().mean(0) + 0.5 * y.float().mean(0)
-    x, y = x.float() - origin, y.float() - origin
+    if not allow_tf32:
+        # Preserve the input precision until the pairwise subtraction.
+        values, indices = c_transform_kernel(
+            x, y, -psi.float(), cost_scale=cost_scale, allow_tf32=False,
+            autotune=autotune, _direct_distance=True, **kernel_kwargs,
+        )
+        return values.detach(), indices.detach()
+
+    # A distant outlier in one cloud can pull the mean far away from
+    # the sites competing for the minimum. Bound each shift by the
+    # overlap of the two coordinate ranges, or their gap if disjoint.
+    dtype = torch.float64 if torch.float64 in (x.dtype, y.dtype) else torch.float32
+    x, y = x.to(dtype), y.to(dtype)
+    xlo, xhi = torch.aminmax(x.detach(), dim=0)
+    ylo, yhi = torch.aminmax(y.detach(), dim=0)
+    left, right = torch.maximum(xlo, ylo), torch.minimum(xhi, yhi)
+    origin = (0.5 * x.mean(0) + 0.5 * y.mean(0)).clamp(
+        min=torch.minimum(left, right), max=torch.maximum(left, right),
+    )
+    x, y = (x - origin).float(), (y - origin).float()
 
     # Tensor cores round the inputs of each dot product to TF32 while the squared norms below are fp32. Rounding the
     # coordinates first makes both describe the same points; otherwise nearby sites trade points.
-    if allow_tf32:
-        x, y = round_to_tf32(x), round_to_tf32(y)
+    x, y = round_to_tf32(x), round_to_tf32(y)
 
     # Precompute bias = cost_scale * ||y||² - ψ
     y_f = y.float()
@@ -170,10 +187,9 @@ class _CTransformCostFunction(torch.autograd.Function):
 
         if ctx.needs_input_grad[0]:
             # ∂L/∂x_i = grad_output * a_i * 2 * cost_scale * (x_i - y_{j*(i)})
-            x_f = x.float()
-            y_f = y.float()
-            y_matched = y_f[argmin_idx]  # [n, d] — gather
-            grad_x = grad_output * (a * 2.0 * cost_scale).unsqueeze(1) * (x_f - y_matched)
+            dtype = torch.float64 if torch.float64 in (x.dtype, y.dtype) else torch.float32
+            delta = x.to(dtype) - y[argmin_idx].to(dtype)
+            grad_x = grad_output * (a * 2.0 * cost_scale).unsqueeze(1) * delta
 
         if ctx.needs_input_grad[2]:
             # ∂L/∂ψ_j = grad_output * (b_j - Σ_{i: j*(i)=j} a_i)
@@ -216,6 +232,7 @@ def c_transform_cost(
         cost_scale: Cost scaling (1.0 for ||x-y||², 0.5 for ||x-y||²/2)
         allow_tf32: Use TF32 tensor cores. The coordinates are rounded to TF32
             before both the dot products and the squared norms are computed.
+            False accumulates squared coordinate differences directly in FP32.
         autotune: Enable kernel autotuning
         a: Source weights [n]. Default: uniform 1/n
         b: Target weights [m]. Default: uniform 1/m

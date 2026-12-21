@@ -44,7 +44,7 @@ class _ParsedInputs:
 
 
 def _center_coords(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.Tensor, *, batched: bool):
-    """Translate both clouds by their joint mass-weighted centroid, in fp32.
+    """Translate both clouds by their joint mass-weighted centroid before the fp32 solve.
 
     Squared-Euclidean OT is translation invariant, so the cost, the potentials and the gradients are unchanged in
     exact arithmetic. The symmetric and alternating solvers subtract alpha = cost_scale * |x|^2 from the potentials
@@ -53,14 +53,14 @@ def _center_coords(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.T
     holds exactly and overflow finite fp16 inputs, and the solvers compute in fp32 anyway. The centroid is detached,
     so it is a constant shift for autograd.
     """
+    dtype = torch.float64 if torch.float64 in (x.dtype, y.dtype) else torch.float32
+    x, y = x.to(dtype), y.to(dtype)
     with torch.no_grad():
-        dims = 1 if batched else 0
-        total = (a.float().sum(dim=-1) + b.float().sum(dim=-1)).clamp_min(torch.finfo(torch.float32).tiny)
-        mu = ((a.float().unsqueeze(-1) * x.float()).sum(dim=dims)
-              + (b.float().unsqueeze(-1) * y.float()).sum(dim=dims)) / total.unsqueeze(-1)
-        if batched:
-            mu = mu.unsqueeze(1)
-    return x.float() - mu, y.float() - mu
+        a, b = a.to(dtype), b.to(dtype)
+        total = a.sum(dim=-1) + b.sum(dim=-1)
+        mu = ((a.unsqueeze(-1) * x).sum(dim=-2)
+              + (b.unsqueeze(-1) * y).sum(dim=-2)) / total.unsqueeze(-1)
+    return (x - mu.unsqueeze(-2)).float(), (y - mu.unsqueeze(-2)).float()
 
 
 def _round_to_tf32(t: torch.Tensor) -> torch.Tensor:

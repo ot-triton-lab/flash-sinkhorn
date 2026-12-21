@@ -370,3 +370,31 @@ def test_weight_requires_grad_guard():
     b_bad = torch.ones(20, device="cuda", requires_grad=True)
     with pytest.raises(ValueError, match="b must not require grad"):
         c_transform_cost(x, y, psi, b=b_bad)
+
+
+@pytest.mark.parametrize("offset", [0., 10000.])
+@pytest.mark.parametrize("tf32", [False, True])
+def test_outliers_preserve_nearby_distances_and_gradients(offset, tf32):
+    x = torch.tensor([[offset]], device="cuda", requires_grad=True)
+    y = x.new_tensor([[2.], [1.], [2.**28], [2.**28]]) + offset
+    psi = x.new_zeros(4, requires_grad=True)
+    opts = dict(allow_tf32=tf32, autotune=False)
+    values, idx = c_transform_fwd(x, y, psi, **opts)
+    dx, dp = torch.autograd.grad(c_transform_cost(x, y, psi, **opts), (x, psi))
+    torch.testing.assert_close(values, x.new_tensor([1.]))
+    assert idx.item() == 1
+    torch.testing.assert_close(dx, x.new_tensor([[-2.]]))
+    torch.testing.assert_close(dp, x.new_tensor([.25, -.75, .25, .25]))
+
+
+@pytest.mark.parametrize("tf32", [False, True])
+def test_fp64_offset_preserves_nearby_sites(tf32):
+    x = torch.tensor([[1e8]], device="cuda", dtype=torch.float64, requires_grad=True)
+    y = x.new_tensor([[1e8 + 2], [1e8 + 1]])
+    psi = x.new_zeros(2, requires_grad=True)
+    opts = dict(allow_tf32=tf32, autotune=False)
+    value, idx = c_transform_fwd(x, y, psi, **opts)
+    dx, dp = torch.autograd.grad(c_transform_cost(x, y, psi, **opts), (x, psi))
+    assert value.item() == 1. and idx.item() == 1
+    torch.testing.assert_close(dx, x.new_tensor([[-2.]]))
+    torch.testing.assert_close(dp, x.new_tensor([.5, -.5]))

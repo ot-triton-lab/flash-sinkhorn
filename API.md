@@ -177,11 +177,11 @@ this.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `allow_tf32` | `bool` | `True` | Allow TF32 for the dot products in the cost. By default this also enables coordinate rounding through `truncate_tf32`. Set `False` for FP32 dot products and, with `truncate_tf32=None`, unrounded centred coordinates. Multiscale rejects `False`. The error of either setting depends on the geometry, `eps`, conditioning and iteration count. |
-| `truncate_tf32` | `bool` or `None` | `None` | `None` follows `allow_tf32`. The dense backends centre all inputs in FP32, including FP16 and BF16 inputs, then round those coordinates to nearest-even TF32 before padding. Gradients and supported HVPs use an identity derivative through rounding. `False` retains unrounded centred coordinates; `True` rounds even with `allow_tf32=False`. Multiscale always rounds, accepts `None`/`True`, and rejects `False`. |
+| `truncate_tf32` | `bool` or `None` | `None` | `None` follows `allow_tf32`. Both dense solvers centre in FP64 when either cloud is FP64 and in FP32 otherwise. They round the resulting FP32 coordinates to nearest-even TF32 before padding when enabled. Gradients and supported HVPs use an identity derivative through rounding. `False` retains unrounded centred coordinates; `True` rounds even with `allow_tf32=False`. Multiscale always rounds, accepts `None`/`True`, and rejects `False`. |
 | `use_exp2` | `bool` | `True` | Compute the log-sum-exp with exp2/log2, as FlashAttention does. |
 
-The symmetric and alternating backends translate both clouds by their joint mass-weighted centroid, in FP32,
-before solving; the multiscale backend preprocesses on its own and the low-level solvers do not. The cost is
+The symmetric and alternating backends subtract the joint mass-weighted centroid before the FP32 solve.
+The multiscale backend preprocesses on its own. Low-level solvers expect preprocessed coordinates. The cost is
 translation invariant, so nothing changes in exact arithmetic, and a common offset no longer enters the FP32 rounding
 of `|x|^2`, which the solvers subtract explicitly. That rounding is relative to `|x|^2`, so clouds spread far from
 their centroid can still lose accuracy at small `eps`. With coordinate rounding enabled, the FP32 norms and TF32
@@ -738,17 +738,17 @@ grad_x, grad_psi = torch.autograd.grad(loss, [x, psi])
 - Differentiable w.r.t. `x` and `psi` only; `y` must not require grad (raises `NotImplementedError`).
 - Weights `a`, `b` must not require grad.
 - Tie-breaking: smallest-`j` wins across tiles.
-- Both clouds are shifted by the average of their two centroids. With
-  `allow_tf32=True` (the default) the centred coordinates are rounded to TF32 before
-  both the dot products and the squared norms are computed, so the two describe the same points.
-  FP32 arithmetic error remains and can change the cell of a point whose two best sites are nearly
-  tied. Pass `allow_tf32=False` to skip TF32 rounding. The x gradient uses the original
+- With `allow_tf32=False`, the streaming kernel subtracts each coordinate pair before
+  squaring in FP32. It preserves FP64 inputs through the subtraction. Use this mode for large offsets or distant outliers. It may be slower
+  for many features.
+- With `allow_tf32=True` (the default), the solver centres the clouds together before
+  rounding to TF32. It clamps the average of the centroids to the overlap or gap
+  between the two ranges along each coordinate. Distant
+  outliers and near ties can change assignments. The x gradient uses the original
   coordinates at the selected cells.
-- Raw kernel: `from flash_sinkhorn.kernels import c_transform_kernel` computes the inner
-  `min_j[-2*cost_scale*⟨x_i, y_j⟩ + bias_j]` over a precomputed `bias = cost_scale*||y||² - psi`;
-  `c_transform_fwd` centres both clouds, optionally rounds the coordinates, and adds back
-  `cost_scale*||x_i||²`. Called directly, the kernel uses the bias as given and does not round the
-  coordinates first; TF32 still applies to its dot products.
+- The low-level `flash_sinkhorn.kernels.c_transform_kernel` computes
+  `min_j[-2*cost_scale*⟨x_i, y_j⟩ + bias_j]` with a caller-supplied bias.
+  Its caller supplies the coordinates and adds the source norm term.
 
 ---
 
