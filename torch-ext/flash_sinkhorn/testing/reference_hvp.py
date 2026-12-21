@@ -4,7 +4,7 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
-from flash_sinkhorn.cg import CGInfo, conjugate_gradient
+from flash_sinkhorn.cg import conjugate_gradient
 
 def sqeuclid_cost_matrix(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Dense squared Euclidean cost (tests/reference only)."""
@@ -79,47 +79,25 @@ def hvp_x_dense_sqeuclid(
     y2_raw = -apply_axis0(y1) + x2
     denom = b_hat + eps_f * float(tau2)
 
-    def _apply_B(z_vec: torch.Tensor) -> torch.Tensor:
-        piz = apply_axis1(z_vec)
-        piT_over_a_piz = apply_axis0(piz / a_hat)
-        return piT_over_a_piz / denom
+    # Reference PCG in the original coordinates. Apply the symmetric
+    # preconditioner in normalized coordinates without allocating an m x m array.
+    scale = denom.rsqrt()
 
-    if use_preconditioner:
-        rhs = y2_raw / denom
+    def coupling(v):
+        return P.T @ ((P @ v) / a_hat)
 
-        def linear_op(z_vec: torch.Tensor) -> torch.Tensor:
-            return z_vec - _apply_B(z_vec)
+    def B(v):
+        return scale * coupling(scale * v)
 
-        def preconditioner(v: torch.Tensor) -> torch.Tensor:
-            b1 = _apply_B(v)
-            b2 = _apply_B(b1)
-            b3 = _apply_B(b2)
-            return v + b1 + b2 + b3
+    def preconditioner(v):
+        t = scale * v
+        return scale * (t + B(t + B(t + B(t))))
 
-        z, info = conjugate_gradient(
-            linear_op,
-            rhs,
-            max_iter=max_cg_iter,
-            rtol=cg_rtol,
-            atol=cg_atol,
-            preconditioner=preconditioner,
-        )
-    else:
-        rhs = y2_raw
-
-        def linear_op(z_vec: torch.Tensor) -> torch.Tensor:
-            piz = apply_axis1(z_vec)
-            piT_over_a_piz = apply_axis0(piz / a_hat)
-            return denom * z_vec - piT_over_a_piz
-
-        z, info = conjugate_gradient(
-            linear_op,
-            rhs,
-            max_iter=max_cg_iter,
-            rtol=cg_rtol,
-            atol=cg_atol,
-            preconditioner=None,
-        )
+    z, info = conjugate_gradient(
+        lambda v: denom * v - coupling(v), y2_raw,
+        max_iter=max_cg_iter, rtol=cg_rtol, atol=cg_atol * float(y2_raw.norm()),
+        preconditioner=preconditioner if use_preconditioner else None,
+    )
 
     z1 = y1 - apply_axis1(z) / a_hat
     z2 = z
@@ -276,48 +254,25 @@ def hvp_x_dense_sqeuclid_semi_unbalanced(
     else:
         denom = diag_y
 
-    def _apply_B(z_vec: torch.Tensor) -> torch.Tensor:
-        """Apply B = diag_y^{-1} @ P^T @ diag_x^{-1} @ P."""
-        piz = apply_axis1(z_vec)
-        piT_over_diag_x_piz = apply_axis0(piz / diag_x)
-        return piT_over_diag_x_piz / denom
+    # Reference PCG in the original coordinates. Apply the symmetric
+    # preconditioner in normalized coordinates without allocating an m x m array.
+    scale = denom.rsqrt()
 
-    if use_preconditioner:
-        rhs = y2_raw / denom
+    def coupling(v):
+        return P.T @ ((P @ v) / diag_x)
 
-        def linear_op(z_vec: torch.Tensor) -> torch.Tensor:
-            return z_vec - _apply_B(z_vec)
+    def B(v):
+        return scale * coupling(scale * v)
 
-        def preconditioner(v: torch.Tensor) -> torch.Tensor:
-            b1 = _apply_B(v)
-            b2 = _apply_B(b1)
-            b3 = _apply_B(b2)
-            return v + b1 + b2 + b3
+    def preconditioner(v):
+        t = scale * v
+        return scale * (t + B(t + B(t + B(t))))
 
-        z, info = conjugate_gradient(
-            linear_op,
-            rhs,
-            max_iter=max_cg_iter,
-            rtol=cg_rtol,
-            atol=cg_atol,
-            preconditioner=preconditioner,
-        )
-    else:
-        rhs = y2_raw
-
-        def linear_op(z_vec: torch.Tensor) -> torch.Tensor:
-            piz = apply_axis1(z_vec)
-            piT_over_diag_x_piz = apply_axis0(piz / diag_x)
-            return denom * z_vec - piT_over_diag_x_piz
-
-        z, info = conjugate_gradient(
-            linear_op,
-            rhs,
-            max_iter=max_cg_iter,
-            rtol=cg_rtol,
-            atol=cg_atol,
-            preconditioner=None,
-        )
+    z, info = conjugate_gradient(
+        lambda v: denom * v - coupling(v), y2_raw,
+        max_iter=max_cg_iter, rtol=cg_rtol, atol=cg_atol * float(y2_raw.norm()),
+        preconditioner=preconditioner if use_preconditioner else None,
+    )
 
     z1 = y1 - apply_axis1(z) / diag_x  # Note: using diag_x, not a_hat
     z2 = z

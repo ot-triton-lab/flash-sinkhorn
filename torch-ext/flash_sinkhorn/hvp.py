@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import torch
 
@@ -16,28 +16,12 @@ __all__ = [
     "inverse_hvp_x_sqeuclid_from_potentials",
 ]
 
-from .cg import conjugate_gradient
-from .kernels.sinkhorn_triton_cg_python_batched import (
-    python_batched_cg_solve,
-    compiled_cg_solve,
-)
-from .kernels.sinkhorn_triton_cg_dense import (
-    hvp_dense_cg,
-    DenseCgInfo,
-)
-# Import from _common for utility functions
+from .cg import CGInfo, conjugate_gradient
+from .kernels._schur import TransportPlan, device_cg
 from .kernels._common import log_weights
 # Import FlashSinkhorn for the solver (no longer using deprecated geomloss module)
 from .kernels.sinkhorn_flashstyle_sqeuclid import (
     sinkhorn_flashstyle_symmetric,
-)
-from .kernels.sinkhorn_triton_apply_sqeuclid import (
-    apply_plan_vec_flashstyle,
-    apply_plan_mat_flashstyle,
-    mat5_sqeuclid,  # Keep OTT-style for now, converts internally
-)
-from .kernels.sinkhorn_triton_apply_fused_sqeuclid import (
-    fused_schur_matvec_sqeuclid,
 )
 
 
@@ -49,7 +33,9 @@ class HvpInfo:
     cg_initial_residual: float
     converged_lambda: float = 0.0  # LM lambda that achieved convergence (0 if not using LM)
     hit_neg_curv: bool = False  # True if CG stopped due to negative curvature (truncated Newton)
-    diagnostic_msg: str = ""  # Deferred diagnostic message for logging after step line
+    diagnostic_msg: str = ""
+    cg_relative_residual: float = 0.
+    cg_tolerance: float = 0.
 
 
 def geomloss_to_ott_potentials(
@@ -182,7 +168,7 @@ def hvp_x_sqeuclid_from_potentials(
     # Too large (>1e-3) slows convergence, too small (<1e-8) causes numerical issues.
     tau2: float = 1e-5,
     max_cg_iter: int = 300,
-    # CG tolerances: 1e-6 is standard. Looser (1e-4) for unbalanced OT outer solve.
+    # Tolerances apply to a normalized Schur right-hand side.
     cg_rtol: float = 1e-6,
     cg_atol: float = 1e-6,
     cg_stabilise_every: int = 0,
@@ -201,8 +187,9 @@ def hvp_x_sqeuclid_from_potentials(
     use_compiled_cg: bool = False,
     use_dense_cg: bool = False,
     autotune: bool = True,
-    cg_x0: Optional[torch.Tensor] = None,  # Initial guess for CG (warm-start)
-) -> Tuple[torch.Tensor, HvpInfo]:
+    cg_x0: Optional[torch.Tensor] = None,
+    cg_backend: Optional[str] = None,
+) -> Tuple[torch.Tensor, HvpInfo] | Tuple[torch.Tensor, torch.Tensor, HvpInfo]:
     """OTT-Hessian-style HVP w.r.t x using streaming transport primitives.
 
     Parameters
@@ -230,368 +217,136 @@ def hvp_x_sqeuclid_from_potentials(
     cg_rtol : float
         Relative CG tolerance
     cg_atol : float
-        Absolute CG tolerance
-    use_dense_cg : bool
-        If True, materialize the transport plan P (O(nm) memory) and use
-        dense matrix-vector products instead of streaming Triton kernels.
-        This is 8x faster for small problems (n <= 8192) but uses O(nm) memory.
-        Recommended for n*m <= 64M entries (256 MB for float32).
-
-    Notes
-    -----
-    - This implementation is correctness-first and uses vector transport kernels
-      for all plan applications. It is *not* optimized yet (matrix applications
-      are performed by looping over feature dimensions).
-    - No cost/plan materialization occurs (except implicit work inside kernels).
-    - For semi-unbalanced OT (rho_x or rho_y != None), the H matrix is PD
-      (positive definite) instead of PSD, which improves CG convergence.
-      The tau2 regularization is automatically disabled in this case.
+        Absolute tolerance for the unit-norm Schur right-hand side.
+    cg_backend : str, optional
+        "streaming", "batched", "compiled" or "dense". Dense materializes
+        the plan in O(nm) memory. Legacy flags are mutually exclusive.
+        The legacy fused flag uses two ordered streaming kernels.
     """
+    legacy = [name for flag, name in (
+        (use_dense_cg, "dense"), (use_batched_cg, "batched"), (use_compiled_cg, "compiled"),
+        (use_fused_matvec, "streaming"),
+    ) if flag]
+    if len(legacy) + (cg_backend is not None) > 1:
+        raise ValueError("Choose only one CG backend.")
+    backend = legacy[0] if legacy else ("streaming" if cg_backend is None else cg_backend)
+    if backend not in ("streaming", "batched", "compiled", "dense"):
+        raise ValueError("Unknown CG backend.")
+    mode = str(preconditioner).lower() if use_preconditioner else "none"
+    if mode not in ("none", "jacobi", "neumann") or precond_terms < 0:
+        raise ValueError("Use none, jacobi or neumann with nonnegative precond_terms.")
+    if backend in ("batched", "compiled") and (mode != "none" or cg_stabilise_every):
+        raise ValueError("Preconditioning and residual restarts require streaming or dense CG.")
+    if any(v is not None and (not math.isfinite(v) or v <= 0) for v in (rho_x, rho_y)):
+        raise ValueError("Marginal penalties must be positive and finite.")
+    if any(not math.isfinite(v) or v < 0 for v in (tau2, max_cg_iter, cg_atol, cg_rtol, cg_stabilise_every)):
+        raise ValueError("Damping, iteration limits and CG tolerances must be nonnegative.")
+    plan = TransportPlan(x, y, f_hat, g_hat, eps=eps, cost_scale=cost_scale, dense=backend == "dense",
+                         allow_tf32=allow_tf32, use_exp2=use_exp2, autotune=autotune,
+                         block_m=block_m, block_n=block_n, block_k=block_k, num_warps=num_warps,
+                         num_stages=num_stages)
+    return _hvp_from_plan(
+        plan, A, backend=backend, rho_x=rho_x, rho_y=rho_y, tau2=tau2,
+        lambda_indef=lambda_indef, return_components=return_components,
+        max_cg_iter=max_cg_iter, cg_rtol=cg_rtol, cg_atol=cg_atol, cg_stabilise_every=cg_stabilise_every,
+        mode=mode, precond_terms=precond_terms, cg_x0=cg_x0,
+    )
 
-    if x.ndim != 2 or y.ndim != 2 or A.ndim != 2:
-        raise ValueError("x,y,A must be 2D tensors.")
-    if not x.is_cuda or not y.is_cuda or not f_hat.is_cuda or not g_hat.is_cuda:
-        raise ValueError("hvp_x_sqeuclid_from_potentials requires CUDA tensors.")
-    n, d = x.shape
-    m, d2 = y.shape
-    if d != d2 or A.shape != (n, d):
-        raise ValueError("Shapes must satisfy x:(n,d), y:(m,d), A:(n,d).")
 
-    eps_f = float(eps)
-
-    # Fast path: Dense CG with cached transport plan
-    # This is 8x faster for small problems (n <= 8192) by avoiding kernel launch overhead
-    if use_dense_cg:
-        hvp, dense_info = hvp_dense_cg(
-            x, y, f_hat, g_hat, A,
-            eps=eps_f,
-            rho_x=rho_x,
-            rho_y=rho_y,
-            tau2=tau2,
-            max_cg_iter=max_cg_iter,
-            cg_rtol=cg_rtol,
-            cg_atol=cg_atol,
-        )
-        return hvp, HvpInfo(
-            cg_converged=bool(dense_info.cg_converged),
-            cg_iters=int(dense_info.cg_iters),
-            cg_residual=float(dense_info.cg_residual),
-            cg_initial_residual=float(dense_info.cg_initial_residual),
-        )
-
-    x_norm2 = (x.float() * x.float()).sum(dim=1).contiguous()
-    y_norm2 = (y.float() * y.float()).sum(dim=1).contiguous()
-
-    # =========================================================================
-    # Convert OTT-style potentials to FlashStyle shifted potentials (once)
-    # =========================================================================
-    # OTT convention: P = exp((f_hat + g_hat - C) / eps)
-    # FlashStyle convention: P = a * b * exp((f_shift + g_shift + 2*cs*xy) / eps)
-    #
-    # Conversion: f_shift = f_hat - eps*log_a - alpha (where alpha = cs*||x||²)
-    # log_a, log_b are a gauge choice: they cancel in the conversion+application
-    # roundtrip (f_shift absorbs -eps*log_a, kernel re-adds +log_a). Any constant
-    # works; uniform -log(n) is conventional.
-    log_a = torch.full((n,), -math.log(n), device=x.device, dtype=torch.float32)
-    log_b = torch.full((m,), -math.log(m), device=x.device, dtype=torch.float32)
-    alpha = cost_scale * x_norm2
-    beta = cost_scale * y_norm2
-    f_shift = f_hat.float() - eps_f * log_a - alpha
-    g_shift = g_hat.float() - eps_f * log_b - beta
-
-    def apply_axis1(vec_m: torch.Tensor) -> torch.Tensor:
-        return apply_plan_vec_flashstyle(
-            x, y, f_shift, g_shift, log_a, log_b, vec_m,
-            eps=eps_f,
-            axis=1,
-            cost_scale=cost_scale,
-            allow_tf32=allow_tf32,
-            use_exp2=use_exp2,
-        )
-
-    def apply_axis0(vec_n: torch.Tensor) -> torch.Tensor:
-        return apply_plan_vec_flashstyle(
-            x, y, f_shift, g_shift, log_a, log_b, vec_n,
-            eps=eps_f,
-            axis=0,
-            cost_scale=cost_scale,
-            allow_tf32=allow_tf32,
-            use_exp2=use_exp2,
-        )
-
-    ones_m = torch.ones((m,), device=x.device, dtype=torch.float32)
-    ones_n = torch.ones((n,), device=x.device, dtype=torch.float32)
-    a_hat = apply_axis1(ones_m)
-    b_hat = apply_axis0(ones_n)
-
-    # Compute diagonal scaling factors for semi-unbalanced OT
-    # In Séjourné et al. "Sinkhorn Divergences for Unbalanced OT":
-    #   tau = rho / (rho + eps) is the damping factor
-    #   When rho -> infinity (balanced), tau -> 1
-    #   When rho -> 0 (fully unbalanced), tau -> 0
-    # The diagonal scaling factor is 1/tau = (rho + eps) / rho
-    #   When rho -> infinity, diag_factor -> 1 (balanced)
-    #   When rho -> 0, diag_factor -> infinity
+def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol, cg_atol,
+                   lambda_indef=1., return_components=False, cg_stabilise_every=0,
+                   mode="none", precond_terms=3, cg_x0=None):
+    x, y = plan.x, plan.y
+    eps_f, cost_scale = plan.eps, plan.cost_scale
+    if A.shape != x.shape or A.device != x.device:
+        raise ValueError("A must have the shape and device of x.")
+    if cg_x0 is not None and (cg_x0.shape != (len(y),) or cg_x0.device != x.device):
+        raise ValueError("cg_x0 must have one entry per target on the input device.")
+    A = A.float()
+    a_hat = plan.apply(torch.ones_like(plan.g), 1)
+    b_hat = plan.apply(torch.ones_like(plan.f), 0)
     is_balanced = rho_x is None and rho_y is None
-
-    if rho_x is not None:
-        diag_factor_x = (float(rho_x) + eps_f) / float(rho_x)  # = 1/tau_x = (rho+eps)/rho
-    else:
-        diag_factor_x = 1.0
-
-    if rho_y is not None:
-        diag_factor_y = (float(rho_y) + eps_f) / float(rho_y)  # = 1/tau_y = (rho+eps)/rho
-    else:
-        diag_factor_y = 1.0
-
-    # CRITICAL: Clamp marginals to prevent division by near-zero values.
-    # For unbalanced OT with sparse transport plans (e.g., clustered data),
-    # some rows/columns can have near-zero mass, causing 1/diag_x → ∞ → NaN.
-    # Use a small epsilon relative to the mean marginal value for stability.
-    marginal_clamp = max(1e-12, eps_f * 1e-10)
-    a_hat_clamped = a_hat.clamp(min=marginal_clamp)
-    b_hat_clamped = b_hat.clamp(min=marginal_clamp)
-
-    # Effective diagonal entries for the H matrix (use clamped marginals)
-    diag_x = diag_factor_x * a_hat_clamped  # (n,)
-    diag_y = diag_factor_y * b_hat_clamped  # (m,)
-
-    vec1 = torch.sum(x * A, dim=1)  # (n,)
-    Py = apply_plan_mat_flashstyle(
-        x, y, f_shift, g_shift, log_a, log_b, y.float(),
-        eps=eps_f,
-        axis=1,
-        cost_scale=cost_scale,
-        allow_tf32=allow_tf32,
-        use_exp2=use_exp2,
-        autotune=autotune,
-    )
-
-    x1 = (2.0 * cost_scale) * (a_hat * vec1 - torch.sum(A * Py, dim=1))
-
-    PT_A = apply_plan_mat_flashstyle(
-        x, y, f_shift, g_shift, log_a, log_b, A.float(),
-        eps=eps_f,
-        axis=0,
-        cost_scale=cost_scale,
-        allow_tf32=allow_tf32,
-        use_exp2=use_exp2,
-        autotune=autotune,
-    )
-    x2 = (2.0 * cost_scale) * (apply_axis0(vec1) - torch.sum(y * PT_A, dim=1))
-
-    # Use diag_x (scaled diagonal) for the Schur complement solve
-    y1 = x1 / diag_x
-    y2_raw = -apply_axis0(y1) + x2
-
-    # Denominator for Schur complement:
-    # - Balanced: denom = b_hat + eps * tau2 (regularization for PSD H)
-    # - Semi/fully unbalanced: denom = diag_y (H is PD, no regularization needed)
+    floor = max(1e-12, eps_f * 1e-10)
+    diag_x = a_hat.clamp_min(floor) * (1. if rho_x is None else 1. + eps_f / rho_x)
+    denom = b_hat.clamp_min(floor) * (1. if rho_y is None else 1. + eps_f / rho_y)
     if is_balanced:
-        denom = diag_y + eps_f * float(tau2)
+        denom = denom + eps_f * tau2
+    # On inactive sites both coupling and RHS vanish. Give these decoupled
+    # equations a unit diagonal so preconditioning cannot amplify roundoff.
+    diag_x = torch.where(plan.active_x, diag_x, 1.)
+    denom = torch.where(plan.active_y, denom, 1.)
+
+    vec1 = (x * A).sum(1)
+    Py = plan.apply(y, 1)
+    x1 = (2 * cost_scale) * (a_hat * vec1 - (A * Py).sum(1))
+    PT_A = plan.apply(A, 0)
+    x2 = (2 * cost_scale) * (plan.apply(vec1, 0) - (y * PT_A).sum(1))
+    y1 = x1 / diag_x
+    rhs = x2 - plan.apply(y1, 0)
+
+    def schur(v):
+        return denom * v - plan.coupling(v, diag_x)
+
+    # For balanced transport S 1 = eps*tau2 1 and the RHS sums to zero.
+    # Project out roundoff in this mode, including the nullspace at tau2=0.
+    active_count = plan.active_y.sum().clamp_min(1) if is_balanced else None
+
+    def project(v):
+        if not is_balanced:
+            return v
+        # Only active target sites belong to the balanced constant mode.
+        active_v = torch.where(plan.active_y, v, 0.)
+        return active_v - plan.active_y * (active_v.sum() / active_count)
+
+    def linear_op(v):
+        return project(schur(project(v)))
+
+    def precondition(v):
+        # PCG on S with M^-1 = sum_k (D^-1 K)^k D^-1, K=P.T diag_x^-1 P.
+        # Each term is symmetric. Jacobi is just the zeroth term.
+        term = project(v) / denom
+        result = term
+        if mode == "neumann":
+            for _ in range(precond_terms):
+                term = plan.coupling(term, diag_x) / denom
+                result = result + term
+        return project(result)
+
+    # Normalize the RHS and warm start together. Report the true residual
+    # in original units, including any error in the projected mode.
+    rhs_norm = rhs.norm()
+    scale = torch.where(rhs_norm > 0, rhs_norm, 1.)
+    norm = float(rhs_norm)
+    init_norm = norm if cg_x0 is None else float((rhs - schur(cg_x0.float())).norm())
+    x0 = None if cg_x0 is None else project(cg_x0.float()) / scale
+    options = dict(x0=x0, max_iter=max_cg_iter, rtol=cg_rtol, atol=cg_atol)
+    normalized_rhs = project(rhs) / scale
+    if norm == 0.:
+        u = torch.zeros_like(rhs)
+        cg_info = CGInfo(True, 0, 0., init_norm)
+    elif backend in ("batched", "compiled", "dense") and mode == "none" and not cg_stabilise_every:
+        u, cg_info = device_cg(linear_op, normalized_rhs, compile_steps=backend == "compiled", **options)
     else:
-        denom = diag_y
-
-    def _apply_B(z_vec: torch.Tensor) -> torch.Tensor:
-        """Apply B = denom^{-1} @ P^T @ diag_x^{-1} @ P."""
-        piz = apply_axis1(z_vec)
-        piT_over_diag_x_piz = apply_axis0(piz / diag_x)
-        return piT_over_diag_x_piz / denom
-
-    precond_mode = str(preconditioner).lower()
-    if not use_preconditioner:
-        precond_mode = "none"
-    if precond_mode not in ("none", "neumann", "jacobi"):
-        raise ValueError("preconditioner must be one of {'none','neumann','jacobi'}.")
-    precond_terms_i = int(precond_terms)
-    if precond_terms_i < 0:
-        raise ValueError("precond_terms must be >= 0.")
-
-    if precond_mode == "none":
-        rhs = y2_raw
-
-        if use_compiled_cg:
-            # Use torch.compile-optimized CG with CUDA graph capture
-            # Best for: small problems (n<=512) or when max_iter iterations are needed.
-            # Note: Runs fixed max_iter iterations (no early exit) for graph compatibility.
-            z, batched_info = compiled_cg_solve(
-                x, y, f_hat, g_hat, diag_x, denom, rhs,
-                eps=eps_f,
-                x2=x_norm2,
-                y2=y_norm2,
-                max_iter=max_cg_iter,
-                rtol=cg_rtol,
-                atol=cg_atol,
-                use_compile=True,
-            )
-            from .cg import CGInfo
-            cg_info = CGInfo(
-                cg_converged=batched_info.cg_converged,
-                cg_iters=batched_info.cg_iters,
-                cg_residual=batched_info.cg_residual,
-                cg_initial_residual=batched_info.cg_initial_residual,
-            )
-        elif use_batched_cg:
-            # Use Python batched CG with external apply_plan_vec kernels
-            # This passes Sinkhorn data directly to the CG solver, avoiding
-            # repeated closure overhead and providing a clean batched interface.
-            z, batched_info = python_batched_cg_solve(
-                x, y, f_hat, g_hat, diag_x, denom, rhs,
-                eps=eps_f,
-                x2=x_norm2,
-                y2=y_norm2,
-                max_iter=max_cg_iter,
-                rtol=cg_rtol,
-                atol=cg_atol,
-                autotune=autotune,
-                x0=cg_x0,
-            )
-            # Convert PythonBatchedCgInfo to CGInfo-like object
-            from .cg import CGInfo
-            cg_info = CGInfo(
-                cg_converged=batched_info.cg_converged,
-                cg_iters=batched_info.cg_iters,
-                cg_residual=batched_info.cg_residual,
-                cg_initial_residual=batched_info.cg_initial_residual,
-            )
-        elif use_fused_matvec:
-            # Use fused Schur complement matvec kernel (single kernel per CG iteration)
-            # Pre-allocate buffer for intermediate P @ z result
-            piz_buffer = torch.empty((n,), device=x.device, dtype=torch.float32)
-
-            # Block sizes for fused kernel (use defaults if not specified)
-            # CRITICAL: BLOCK_K must be < D to ensure multiple k iterations.
-            # The Triton compiler has a bug where BLOCK_K >= D causes incorrect results.
-            fused_block_m = block_m if block_m is not None else 64
-            fused_block_n = block_n if block_n is not None else 64
-            if block_k is not None:
-                fused_block_k = block_k
-            elif d >= 64:
-                fused_block_k = 32  # Forces at least 2 k iterations for d >= 64
-            elif d >= 32:
-                fused_block_k = 16  # Forces at least 2 k iterations for d >= 32
-            else:
-                fused_block_k = 16  # Minimum for tl.dot
-
-            def linear_op(z_vec: torch.Tensor) -> torch.Tensor:
-                nonlocal piz_buffer
-                result, piz_buffer = fused_schur_matvec_sqeuclid(
-                    x, y, f_hat, g_hat, z_vec, diag_x, denom,
-                    eps=eps_f,
-                    x2=x_norm2,
-                    y2=y_norm2,
-                    piz_buffer=piz_buffer,
-                    block_m=fused_block_m,
-                    block_n=fused_block_n,
-                    block_k=fused_block_k,
-                    num_warps=num_warps,
-                    num_stages=num_stages,
-                    use_exp2=use_exp2,
-                    allow_tf32=allow_tf32,
-                )
-                return result
-
-            z, cg_info = conjugate_gradient(
-                linear_op,
-                rhs,
-                x0=cg_x0,
-                max_iter=max_cg_iter,
-                rtol=cg_rtol,
-                atol=cg_atol,
-                preconditioner=None,
-                stabilise_every=cg_stabilise_every,
-            )
-        else:
-            # Original two-kernel approach (axis1 + axis0)
-            def linear_op(z_vec: torch.Tensor) -> torch.Tensor:
-                piz = apply_axis1(z_vec)
-                piT_over_diag_x_piz = apply_axis0(piz / diag_x)
-                return denom * z_vec - piT_over_diag_x_piz
-
-            z, cg_info = conjugate_gradient(
-                linear_op,
-                rhs,
-                x0=cg_x0,
-                max_iter=max_cg_iter,
-                rtol=cg_rtol,
-                atol=cg_atol,
-                preconditioner=None,
-                stabilise_every=cg_stabilise_every,
-            )
-    else:
-        rhs = y2_raw / denom
-
-        def linear_op(z_vec: torch.Tensor) -> torch.Tensor:
-            return z_vec - _apply_B(z_vec)
-
-        precond_fn = None
-        if precond_mode == "neumann":
-            def precond_fn(v: torch.Tensor) -> torch.Tensor:
-                out = v
-                cur = v
-                for _ in range(precond_terms_i):
-                    cur = _apply_B(cur)
-                    out = out + cur
-                return out
-
-        z, cg_info = conjugate_gradient(
-            linear_op,
-            rhs,
-            x0=cg_x0,
-            max_iter=max_cg_iter,
-            rtol=cg_rtol,
-            atol=cg_atol,
-            preconditioner=precond_fn,
-            stabilise_every=cg_stabilise_every,
+        u, cg_info = conjugate_gradient(
+            linear_op, normalized_rhs, preconditioner=None if mode == "none" else precondition,
+            stabilise_every=cg_stabilise_every, **options,
         )
+    z2 = project(u) * scale
+    residual = float((rhs - schur(z2)).norm())
+    tolerance = max(cg_atol * norm, cg_rtol * init_norm)
+    relative = residual / norm if norm else (0. if residual == 0 else math.inf)
 
-    # Use diag_x for the back-solve
-    z1 = y1 - apply_axis1(z) / diag_x
-    z2 = z
-
-    vec2_z = apply_axis1(z2)  # (n,)
-    Py_z2 = apply_plan_mat_flashstyle(
-        x, y, f_shift, g_shift, log_a, log_b, y.float(),
-        eps=eps_f,
-        axis=1,
-        cost_scale=cost_scale,
-        scale=z2,
-        allow_tf32=allow_tf32,
-        use_exp2=use_exp2,
-        autotune=autotune,
-    )
-    RTz = (2.0 * cost_scale) * (
+    vec2_z = plan.apply(z2, 1)
+    z1 = y1 - vec2_z / diag_x
+    Py_z2 = plan.apply(y, 1, scale=z2)
+    RTz = (2 * cost_scale) * (
         x * (a_hat * z1)[:, None] - Py * z1[:, None] + x * vec2_z[:, None] - Py_z2
     )
-
-    # Full Hessian: H = (1/ε) R^T (H*)^{-1} R + E
-    # where E = Mat1 + Mat2 + Mat3 + Mat4 + Mat5
-    # - Mat1 = 2μI @ A (positive diagonal, PSD)
-    # - Mat2, Mat3, Mat4, Mat5 = covariance terms (can cause indefiniteness)
-    Mat1 = (2.0 * cost_scale) * a_hat[:, None] * A
-    Mat2 = (-4.0 * cost_scale**2 / eps_f) * x * (vec1 * a_hat)[:, None]
-    Mat3 = (4.0 * cost_scale**2 / eps_f) * Py * vec1[:, None]
-    vec2 = torch.sum(Py * A, dim=1)
-    Mat4 = (4.0 * cost_scale**2 / eps_f) * x * vec2[:, None]
-
-    Mat5 = mat5_sqeuclid(
-        x,
-        y,
-        f_hat,
-        g_hat,
-        A,
-        eps=eps_f,
-        cost_scale=cost_scale,
-        x2=x_norm2,
-        y2=y_norm2,
-        allow_tf32=allow_tf32,
-        block_m=block_m,
-        block_n=block_n,
-        block_k=block_k,
-        num_warps=num_warps,
-        num_stages=num_stages,
-        use_exp2=use_exp2,
-    )
+    Mat1 = (2 * cost_scale) * a_hat[:, None] * A
+    Mat2 = (-4 * cost_scale**2 / eps_f) * x * (vec1 * a_hat)[:, None]
+    Mat3 = (4 * cost_scale**2 / eps_f) * Py * vec1[:, None]
+    Mat4 = (4 * cost_scale**2 / eps_f) * x * (Py * A).sum(1)[:, None]
+    Mat5 = plan.mat5(A)
 
     # Selective damping: PSD_part + lambda_indef * indefinite_part
     # - RTz/eps + Mat1 is always PSD (implicit term + positive diagonal)
@@ -603,10 +358,13 @@ def hvp_x_sqeuclid_from_potentials(
     indefinite_part = Mat2 + Mat3 + Mat4 + Mat5
 
     info = HvpInfo(
-        cg_converged=bool(cg_info.cg_converged),
-        cg_iters=int(cg_info.cg_iters),
-        cg_residual=float(cg_info.cg_residual),
-        cg_initial_residual=float(cg_info.cg_initial_residual),
+        cg_converged=not cg_info.breakdown and math.isfinite(residual) and residual <= tolerance,
+        cg_iters=cg_info.cg_iters,
+        cg_residual=residual,
+        cg_initial_residual=init_norm,
+        cg_relative_residual=relative,
+        cg_tolerance=tolerance,
+        diagnostic_msg=cg_info.breakdown,
     )
 
     if return_components:
@@ -631,6 +389,7 @@ def hvp_x_sqeuclid(
     A: torch.Tensor,
     *,
     eps_list: Sequence[float],
+    cost_scale: float = 1.,
     tau2: float = 1e-5,
     max_cg_iter: int = 300,
     cg_rtol: float = 1e-6,
@@ -657,6 +416,7 @@ def hvp_x_sqeuclid(
         a,
         b,
         eps_list=eps_list,
+        cost_scale=cost_scale,
         allow_tf32=allow_tf32,
         use_exp2=use_exp2,
         autotune=autotune,
@@ -675,6 +435,7 @@ def hvp_x_sqeuclid(
         g_hat,
         A,
         eps=eps,
+        cost_scale=cost_scale,
         tau2=tau2,
         max_cg_iter=max_cg_iter,
         cg_rtol=cg_rtol,
@@ -688,6 +449,7 @@ def hvp_x_sqeuclid(
         block_m=block_m,
         block_n=block_n,
         block_k=block_k,
+        autotune=autotune,
         num_warps=int(num_warps or 4),
         num_stages=num_stages,
     )
@@ -704,6 +466,8 @@ def inverse_hvp_x_sqeuclid_from_potentials(
     rho_x: Optional[float] = None,
     rho_y: Optional[float] = None,
     tau2: float = 1e-5,
+    cost_scale: float = 1.,
+    autotune: bool = True,
     max_outer_iter: int = 100,
     outer_rtol: float = 1e-6,
     outer_atol: float = 1e-6,
@@ -724,8 +488,8 @@ def inverse_hvp_x_sqeuclid_from_potentials(
 ) -> Tuple[torch.Tensor, HvpInfo]:
     """Solve H @ z = gr for z, i.e., compute z = H⁻¹ @ gr (inverse HVP).
 
-    This is equivalent to what OTT-JAX's ImplicitDiff computes for gradient
-    backpropagation through Sinkhorn. Uses CG with our HVP as the matvec.
+    Requires a positive definite coordinate Hessian. CG stops on nonpositive
+    curvature. Use implicit_grad_x for derivatives of a loss on the potentials.
 
     Parameters
     ----------
@@ -769,13 +533,7 @@ def inverse_hvp_x_sqeuclid_from_potentials(
 
     Notes
     -----
-    This function solves H @ z = gr where H is the Hessian of the OT cost
-    w.r.t. x at the converged potentials. The solution z = H⁻¹ @ gr is what
-    OTT-JAX's ImplicitDiff computes for gradient backpropagation.
-
-    The solve uses CG with hvp_x_sqeuclid_from_potentials as the matvec,
-    which itself uses CG internally for the Schur complement. This results
-    in a nested CG structure, but converges quickly in practice.
+    A failed inner solve also marks the outer result as unconfirmed.
     """
     if x.ndim != 2 or y.ndim != 2 or gr.ndim != 2:
         raise ValueError("x, y, gr must be 2D tensors.")
@@ -787,17 +545,22 @@ def inverse_hvp_x_sqeuclid_from_potentials(
         raise ValueError("Shapes must satisfy x:(n,d), y:(m,d), gr:(n,d).")
 
     # Flatten gr for CG (CG works with 1D vectors)
-    gr_flat = gr.reshape(-1)
+    gr_flat = gr.float().reshape(-1)
+
+    failed_inner = 0
 
     def hvp_matvec(v_flat: torch.Tensor) -> torch.Tensor:
         """Compute H @ v using our HVP function."""
         v = v_flat.reshape(n, d)
-        hvp_result, _ = hvp_x_sqeuclid_from_potentials(
+        nonlocal failed_inner
+        hvp_result, inner = hvp_x_sqeuclid_from_potentials(
             x, y, f_hat, g_hat, v,
             eps=eps,
             rho_x=rho_x,
             rho_y=rho_y,
             tau2=tau2,
+            cost_scale=cost_scale,
+            autotune=autotune,
             max_cg_iter=max_inner_iter,
             cg_rtol=inner_rtol,
             cg_atol=inner_atol,
@@ -813,6 +576,7 @@ def inverse_hvp_x_sqeuclid_from_potentials(
             num_warps=num_warps,
             num_stages=num_stages,
         )
+        failed_inner += int(not inner.cg_converged)
         return hvp_result.reshape(-1)
 
     # Solve H @ z = gr using CG
@@ -828,7 +592,13 @@ def inverse_hvp_x_sqeuclid_from_potentials(
 
     z = z_flat.reshape(n, d)
     return z, HvpInfo(
-        cg_converged=bool(cg_info.cg_converged),
+        cg_converged=cg_info.cg_converged and not failed_inner,
+        cg_tolerance=max(outer_atol, outer_rtol * cg_info.cg_initial_residual),
+        cg_relative_residual=(cg_info.cg_residual / cg_info.cg_initial_residual
+                              if cg_info.cg_initial_residual else 0.),
+        hit_neg_curv=cg_info.breakdown == "nonpositive curvature",
+        diagnostic_msg=" ".join(filter(None, [cg_info.breakdown,
+                                f"{failed_inner} unconfirmed inner solves" if failed_inner else ""])),
         cg_iters=int(cg_info.cg_iters),
         cg_residual=float(cg_info.cg_residual),
         cg_initial_residual=float(cg_info.cg_initial_residual),

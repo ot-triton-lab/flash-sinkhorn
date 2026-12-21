@@ -256,6 +256,7 @@ class _SinkhornGradFn(torch.autograd.Function):
                     use_preconditioner=ctx.hvp_use_preconditioner,
                     allow_tf32=False,  # HVP requires full fp32 precision
                     use_exp2=ctx.use_exp2,
+                    autotune=ctx.autotune,
                     block_m=ctx.block_m,
                     block_n=ctx.block_n,
                     block_k=ctx.block_k,
@@ -263,7 +264,7 @@ class _SinkhornGradFn(torch.autograd.Function):
                     num_stages=ctx.num_stages,
                 )
                 if not info.cg_converged:
-                    required = max(ctx.hvp_cg_atol, ctx.hvp_cg_rtol * info.cg_initial_residual)
+                    required = info.cg_tolerance
                     warnings.warn(
                         f"Hessian-vector product: conjugate gradients did not confirm convergence after "
                         f"{info.cg_iters} iterations (residual {info.cg_residual:.3g}, required <= {required:.3g}), "
@@ -298,7 +299,7 @@ def _dual_cost(a, b, f, g, rho_x, rho_y, eps):
         pot = torch.where(w > 0, pot, torch.zeros_like(pot))  # 0 * inf would give nan
         if rho is None:
             return (w * pot).sum()
-        return (rho + eps / 2) * (w * (1 - (-pot / rho).exp())).sum()
+        return (rho + eps / 2) * (w * (-torch.expm1(-pot / rho))).sum()
 
     return side(a, f, rho_x) + side(b, g, rho_y)
 
@@ -357,7 +358,7 @@ class _SinkhornCostFn(torch.autograd.Function):
             )
             f_grad, g_grad = f_cost, g_cost
 
-            ctx.save_for_backward(x, y, a, b, f_cost, g_cost, f_grad, g_grad)
+            ctx.save_for_backward(x, y, a, b, f_cost, g_cost, f_grad, g_grad, label_x, label_y, label_cost_matrix)
             ctx.eps = eps
             ctx.rho_x = config.rho_x
             ctx.rho_y = config.rho_y
@@ -369,9 +370,6 @@ class _SinkhornCostFn(torch.autograd.Function):
             ctx.block_k = config.block_k
             ctx.num_warps = config.num_warps
             ctx.num_stages = config.num_stages
-            ctx.label_x = None
-            ctx.label_y = None
-            ctx.label_cost_matrix_stored = None
             ctx.lambda_x = 1.0
             ctx.lambda_y = 0.0
             ctx.config = config
@@ -442,7 +440,7 @@ class _SinkhornCostFn(torch.autograd.Function):
             )
             f_grad, g_grad = f_cost, g_cost
 
-        ctx.save_for_backward(x, y, a, b, f_cost, g_cost, f_grad, g_grad)
+        ctx.save_for_backward(x, y, a, b, f_cost, g_cost, f_grad, g_grad, label_x, label_y, label_cost_matrix)
         ctx.eps = float(eps_list[-1])
         ctx.rho_x = config.rho_x
         ctx.rho_y = config.rho_y
@@ -454,9 +452,6 @@ class _SinkhornCostFn(torch.autograd.Function):
         ctx.block_k = config.block_k
         ctx.num_warps = config.num_warps
         ctx.num_stages = config.num_stages
-        ctx.label_x = label_x
-        ctx.label_y = label_y
-        ctx.label_cost_matrix_stored = label_cost_matrix
         ctx.lambda_x = config.lambda_x
         ctx.lambda_y = config.lambda_y
         ctx.config = config
@@ -465,7 +460,7 @@ class _SinkhornCostFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        x, y, a, b, f_cost, g_cost, f_grad, g_grad = ctx.saved_tensors
+        x, y, a, b, f_cost, g_cost, f_grad, g_grad, label_x, label_y, label_cost_matrix = ctx.saved_tensors
         config = ctx.config
         grad_x = grad_y = grad_a = grad_b = None
 
@@ -500,9 +495,9 @@ class _SinkhornCostFn(torch.autograd.Function):
                 ctx.rho_x,
                 ctx.rho_y,
                 config.cost_scale,
-                ctx.label_x,
-                ctx.label_y,
-                ctx.label_cost_matrix_stored,
+                label_x,
+                label_y,
+                label_cost_matrix,
                 ctx.lambda_x,
                 ctx.lambda_y,
                 f_cost,
@@ -517,7 +512,7 @@ class _SinkhornCostFn(torch.autograd.Function):
             if rho is None:
                 return pot
             pot = torch.where(w > 0, pot, torch.zeros_like(pot))
-            return (rho + ctx.eps) * (1 - (-pot / rho).exp())
+            return (rho + ctx.eps) * (-torch.expm1(-pot / rho))
 
         if a.requires_grad:
             grad_a = grad_out * weight_grad(a, f_cost, ctx.rho_x)

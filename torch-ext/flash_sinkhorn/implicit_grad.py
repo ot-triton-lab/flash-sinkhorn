@@ -19,7 +19,7 @@ from typing import Optional, Tuple
 
 import torch
 
-from .cg import CGInfo, conjugate_gradient
+from .cg import conjugate_gradient
 from .kernels.sinkhorn_triton_apply_sqeuclid import (
     apply_plan_vec_flashstyle,
     apply_plan_mat_flashstyle,
@@ -51,6 +51,7 @@ def implicit_grad_x_from_potentials(
     cg_atol: float = 1e-6,
     allow_tf32: bool = False,
     use_exp2: bool = True,
+    autotune: bool = True,
 ) -> Tuple[torch.Tensor, ImplicitGradInfo]:
     """Compute implicit gradient ∂L/∂x via IFT. Balanced OT only.
 
@@ -120,7 +121,13 @@ def implicit_grad_x_from_potentials(
     if log_b is None:
         log_b = torch.full((m,), -math.log(m), device=x.device, dtype=torch.float32)
 
-    # Use FlashStyle kernels (always - the new primary implementation)
+    # Only gauge-invariant losses have an unambiguous derivative without
+    # a specified gauge for the balanced dual potentials.
+    if grad_f.shape != (n,) or grad_g.shape != (m,):
+        raise ValueError("Provide one upstream derivative per potential.")
+    if not torch.isclose(grad_f.double().sum(), grad_g.double().sum(), atol=1e-7):
+        raise ValueError("Balanced implicit differentiation requires sum(grad_f) == sum(grad_g).")
+
     def apply_P(vec_m: torch.Tensor) -> torch.Tensor:
         """Compute P @ vec using FlashStyle (row reduction)."""
         return apply_plan_vec_flashstyle(
@@ -142,7 +149,7 @@ def implicit_grad_x_from_potentials(
         return apply_plan_mat_flashstyle(
             x, y, f_hat, g_hat, log_a, log_b, mat,
             eps=eps_f, axis=1, cost_scale=cost_scale,
-            scale=scale,
+            scale=scale, autotune=autotune,
             allow_tf32=allow_tf32, use_exp2=use_exp2,
         )
 
@@ -174,6 +181,9 @@ def implicit_grad_x_from_potentials(
     # With regularization:
     #   [diag(c + eps*tau2)/eps - P^T @ diag(1/r) @ P / eps] @ λ_g = rhs
 
+    if not ((torch.isfinite(r) & (r > 0)).all() & (torch.isfinite(c) & (c > 0)).all()):
+        raise ValueError("Implicit gradients require finite positive marginals. Remove zero-weight points.")
+
     # Compute RHS for Schur complement
     rhs = grad_g - apply_PT(grad_f / r)  # grad_g - P^T @ (grad_f / r)
 
@@ -202,18 +212,8 @@ def implicit_grad_x_from_potentials(
     # =========================================================================
     # Compute ∂L/∂x = -(∂F/∂x)^T @ λ
     # =========================================================================
-    # F_f = r - a, so ∂r/∂x contributes to ∂L/∂x via λ_f
-    # F_g = c - b, so ∂c/∂x contributes to ∂L/∂x via λ_g
-    #
-    # ∂r_i/∂x_i = (2/eps) * P_i,:  @ (x_i - y)  (derivative of row sum)
-    # ∂c_j/∂x = (2/eps) * P_:,j @ (x - y_j)     (derivative of col sum)
-    #
-    # The full gradient is:
-    # ∂L/∂x_i = sum_j ∂r_i/∂x_i @ λ_f_i + sum_j ∂c_j/∂x_i @ λ_g_j
-    #
-    # After simplification (similar to explicit gradient):
-    # ∂L/∂x_i = (2/eps) * [λ_f_i * (x_i * r_i - (P @ y)_i) +
-    #                       (P @ (λ_g * y))_i - (P @ λ_g)_i * x_i]
+    # The adjoint contracts (lambda_f[i] + lambda_g[j]) * P[i,j]
+    # with 2 * cost_scale * (x[i] - y[j]) / eps.
 
     # Compute P @ y and P @ (λ_g * y)
     Py = apply_P_mat(y.float())
@@ -225,7 +225,7 @@ def implicit_grad_x_from_potentials(
     P_lambda_g = apply_P(lambda_g)
 
     # Implicit gradient
-    # ∂L/∂x = (2/eps) * [λ_f * (x * r - P @ y) + (P @ λ_g) * x - P @ (λ_g * y)]
+    # ∂L/∂x = (2*cost_scale/eps) * [λ_f * (x * r - P @ y) + (P @ λ_g) * x - P @ (λ_g * y)]
     #
     # Term 1: λ_f * (x * r - P @ y)
     term1 = lambda_f[:, None] * (x * r[:, None] - Py)
@@ -233,7 +233,7 @@ def implicit_grad_x_from_potentials(
     # Term 2: (P @ λ_g) * x - P @ (λ_g * y)
     term2 = P_lambda_g[:, None] * x - Py_lambda
 
-    grad_x = (2.0 / eps_f) * (term1 + term2)
+    grad_x = (2.0 * cost_scale / eps_f) * (term1 + term2)
 
     return grad_x, ImplicitGradInfo(
         cg_converged=bool(cg_info.cg_converged),
@@ -280,6 +280,8 @@ def implicit_grad_x(
         standard_to_shifted_potentials,
     )
 
+    if not ((a > 0).all() & (b > 0).all()):
+        raise ValueError("Implicit gradients require positive weights. Remove zero-weight points.")
     # Solve Sinkhorn to get potentials
     f, g = sinkhorn_flashstyle_symmetric(
         x, y, a, b,
@@ -297,8 +299,8 @@ def implicit_grad_x(
     alpha = cost_scale * (x.float() ** 2).sum(dim=1)
     beta = cost_scale * (y.float() ** 2).sum(dim=1)
     f_hat, g_hat = standard_to_shifted_potentials(f, g, alpha, beta)
-    log_a = torch.log(a.clamp(min=1e-20))
-    log_b = torch.log(b.clamp(min=1e-20))
+    log_a = a.float().log()
+    log_b = b.float().log()
 
     return implicit_grad_x_from_potentials(
         x, y, f_hat, g_hat, grad_f, grad_g,
@@ -310,6 +312,7 @@ def implicit_grad_x(
         max_cg_iter=max_cg_iter,
         cg_rtol=cg_rtol,
         cg_atol=cg_atol,
+        autotune=autotune,
         allow_tf32=allow_tf32,
         use_exp2=use_exp2,
     )

@@ -14,6 +14,7 @@ FlashAttention's online softmax with correction factor.
 """
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import torch
@@ -453,6 +454,10 @@ def apply_plan_mat_flashstyle(
         if scale.shape != (m,):
             raise ValueError("scale must have shape (m,).")
 
+    if not all(v.is_floating_point() for v in (x, y, f_hat, g_hat, log_a, log_b, mat)):
+        raise TypeError("Plan application requires floating-point tensors.")
+    if not math.isfinite(eps) or eps <= 0:
+        raise ValueError("eps must be finite and positive.")
     eps_f = float(eps)
     coord_scale = 2.0 * cost_scale
 
@@ -476,7 +481,10 @@ def apply_plan_mat_flashstyle(
 
     if not use_autotune:
         if block_m is None or block_n is None or block_k is None:
-            block_m, block_n, block_k = _default_block_sizes(n, m, d)
+            bm, bn, bk = _default_block_sizes(n, m, d)
+            block_m = bm if block_m is None else block_m
+            block_n = bn if block_n is None else block_n
+            block_k = bk if block_k is None else block_k
         if block_k < 16:
             block_k = 16
         if block_d is None:
@@ -599,7 +607,7 @@ def _apply_plan_axis1_vec_flashstyle_kernel(
     log_a_ptr, log_b_ptr,
     vec_ptr, out_ptr,
     # Dimensions
-    N, M,
+    N, M, D: tl.constexpr,
     # Strides
     stride_x0, stride_x1,
     stride_y0, stride_y1,
@@ -655,10 +663,10 @@ def _apply_plan_axis1_vec_flashstyle_kernel(
 
         # Compute dot product x @ y^T via tiled matmul
         dot = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-        for k0 in range(0, stride_x0, BLOCK_K):  # stride_x0 = D
+        for k0 in range(0, D, BLOCK_K):
             k0 = tl.multiple_of(k0, BLOCK_K)
             offs_k = k0 + tl.arange(0, BLOCK_K)
-            mask_k = offs_k < stride_x0
+            mask_k = offs_k < D
 
             # Load x[i, k] and y[j, k]
             x_ik = tl.load(
@@ -685,13 +693,14 @@ def _apply_plan_axis1_vec_flashstyle_kernel(
         block_max = tl.max(vals, axis=1)
         new_m = tl.maximum(m_i, block_max)
 
+        shift = tl.where(new_m == -float("inf"), 0.0, new_m)
         # Compute exp weights
         if USE_EXP2:
-            alpha = tl.exp2((m_i - new_m) * LOG2E)
-            w = tl.exp2((vals - new_m[:, None]) * LOG2E)
+            alpha = tl.exp2((m_i - shift) * LOG2E)
+            w = tl.exp2((vals - shift[:, None]) * LOG2E)
         else:
-            alpha = tl.exp(m_i - new_m)
-            w = tl.exp(vals - new_m[:, None])
+            alpha = tl.exp(m_i - shift)
+            w = tl.exp(vals - shift[:, None])
 
         # Update running weighted sum: o_i = o_i * alpha + sum_j(w_ij * vec_j)
         o_i = o_i * alpha + tl.sum(w * vec_j[None, :], axis=1)
@@ -719,7 +728,7 @@ def _apply_plan_axis0_vec_flashstyle_kernel(
     log_a_ptr, log_b_ptr,
     vec_ptr, out_ptr,
     # Dimensions
-    N, M,
+    N, M, D: tl.constexpr,
     # Strides
     stride_x0, stride_x1,
     stride_y0, stride_y1,
@@ -775,10 +784,10 @@ def _apply_plan_axis0_vec_flashstyle_kernel(
 
         # Compute dot product x @ y^T via tiled matmul
         dot = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-        for k0 in range(0, stride_x0, BLOCK_K):  # stride_x0 = D
+        for k0 in range(0, D, BLOCK_K):
             k0 = tl.multiple_of(k0, BLOCK_K)
             offs_k = k0 + tl.arange(0, BLOCK_K)
-            mask_k = offs_k < stride_x0
+            mask_k = offs_k < D
 
             # Load x[i, k] and y[j, k]
             x_ik = tl.load(
@@ -806,13 +815,14 @@ def _apply_plan_axis0_vec_flashstyle_kernel(
         block_max = tl.max(vals, axis=1)
         new_m = tl.maximum(m_j, block_max)
 
+        shift = tl.where(new_m == -float("inf"), 0.0, new_m)
         # Compute exp weights
         if USE_EXP2:
-            alpha = tl.exp2((m_j - new_m) * LOG2E)
-            w = tl.exp2((vals - new_m[:, None]) * LOG2E)
+            alpha = tl.exp2((m_j - shift) * LOG2E)
+            w = tl.exp2((vals - shift[:, None]) * LOG2E)
         else:
-            alpha = tl.exp(m_j - new_m)
-            w = tl.exp(vals - new_m[:, None])
+            alpha = tl.exp(m_j - shift)
+            w = tl.exp(vals - shift[:, None])
 
         # Update running weighted sum: o_j = o_j * alpha + sum_i(w_ji * vec_i)
         o_j = o_j * alpha + tl.sum(w * vec_i[None, :], axis=1)
@@ -880,19 +890,29 @@ def apply_plan_vec_flashstyle(
     Returns:
         out: Result vector [n] for axis=1, [m] for axis=0
     """
+    if axis not in (0, 1):
+        raise ValueError("axis must be 0 or 1.")
+    if x.ndim != 2 or y.ndim != 2 or x.shape[1] != y.shape[1]:
+        raise ValueError("x and y must be 2D with the same feature dimension.")
     n, d = x.shape
     m = y.shape[0]
+    if min(n, m, d) == 0:
+        raise ValueError("Plan application requires nonempty point clouds.")
+    vectors = (("f_hat", f_hat, n), ("g_hat", g_hat, m),
+               ("log_a", log_a, n), ("log_b", log_b, m), ("vec", vec, m if axis == 1 else n))
+    for name, tensor, size in vectors:
+        if tensor.shape != (size,):
+            raise ValueError(f"{name} must have shape ({size},) for axis={axis}.")
+    if not x.is_cuda:
+        raise ValueError("CUDA required.")
+    _validate_device(x, [("y", y)] + [(name, v) for name, v, _ in vectors])
+    if not all(v.is_floating_point() for v in (x, y, f_hat, g_hat, log_a, log_b, vec)):
+        raise TypeError("Plan application requires floating-point tensors.")
+    x, y = x.contiguous(), y.contiguous()
+    f_hat, g_hat, log_a, log_b, vec = (v.float().contiguous() for _, v, _ in vectors)
 
-    # Validate inputs
-    assert f_hat.shape == (n,), f"f_hat shape {f_hat.shape} != ({n},)"
-    assert g_hat.shape == (m,), f"g_hat shape {g_hat.shape} != ({m},)"
-    assert log_a.shape == (n,), f"log_a shape {log_a.shape} != ({n},)"
-    assert log_b.shape == (m,), f"log_b shape {log_b.shape} != ({m},)"
-
-    # Ensure contiguous
-    x = x.contiguous()
-    y = y.contiguous()
-
+    if not math.isfinite(eps) or eps <= 0:
+        raise ValueError("eps must be finite and positive.")
     # Convert eps to float32
     eps_f = float(eps)
 
@@ -901,7 +921,6 @@ def apply_plan_vec_flashstyle(
 
     if axis == 1:
         # P @ vec: output shape [n]
-        assert vec.shape == (m,), f"vec shape {vec.shape} != ({m},) for axis=1"
         out = torch.empty(n, device=x.device, dtype=torch.float32)
 
         grid = (triton.cdiv(n, block_m),)
@@ -910,7 +929,7 @@ def apply_plan_vec_flashstyle(
             f_hat, g_hat,
             log_a, log_b,
             vec, out,
-            n, m,
+            n, m, d,
             x.stride(0), x.stride(1),
             y.stride(0), y.stride(1),
             eps_f,
@@ -926,7 +945,6 @@ def apply_plan_vec_flashstyle(
         return out
 
     # axis == 0: P^T @ vec
-    assert vec.shape == (n,), f"vec shape {vec.shape} != ({n},) for axis=0"
     out = torch.empty(m, device=x.device, dtype=torch.float32)
 
     grid = (triton.cdiv(m, block_n),)
@@ -935,7 +953,7 @@ def apply_plan_vec_flashstyle(
         f_hat, g_hat,
         log_a, log_b,
         vec, out,
-        n, m,
+        n, m, d,
         x.stride(0), x.stride(1),
         y.stride(0), y.stride(1),
         eps_f,

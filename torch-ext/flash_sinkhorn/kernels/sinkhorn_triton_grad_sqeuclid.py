@@ -7,7 +7,7 @@ import triton
 import triton.language as tl
 
 from ._common import _cache_key_bucket
-from ._triton_helpers import _tiled_dot
+from ._triton_helpers import _tiled_dot, _online_softmax_rescale, _online_softmax_rescale_axis0
 from ._common import log_weights
 
 
@@ -243,14 +243,7 @@ def _geomloss_grad_sqeuclid_impl(
                 vals = (g - cost) * inv_eps + logb
             # Out-of-bounds columns already have logb=-inf from the masked load.
 
-            block_max = tl.max(vals, axis=1)
-            new_m = tl.maximum(m_i, block_max)
-            if USE_EXP2:
-                alpha = tl.exp2(m_i - new_m)
-                w = tl.exp2(vals - new_m[:, None])
-            else:
-                alpha = tl.exp(m_i - new_m)
-                w = tl.exp(vals - new_m[:, None])
+            new_m, alpha, w = _online_softmax_rescale(vals, m_i, USE_EXP2)
 
             l_i = l_i * alpha + tl.sum(w, axis=1)
             o = o * alpha[:, None]
@@ -363,14 +356,7 @@ def _geomloss_grad_sqeuclid_impl(
             vals = (f - cost) * inv_eps + loga
         # Out-of-bounds rows already have loga=-inf from the masked load.
 
-        block_max = tl.max(vals, axis=0)
-        new_m = tl.maximum(m_j, block_max)
-        if USE_EXP2:
-            alpha = tl.exp2(m_j - new_m)
-            w = tl.exp2(vals - new_m[None, :])
-        else:
-            alpha = tl.exp(m_j - new_m)
-            w = tl.exp(vals - new_m[None, :])
+        new_m, alpha, w = _online_softmax_rescale_axis0(vals, m_j, USE_EXP2)
 
         l_j = l_j * alpha + tl.sum(w, axis=0)
         o = o * alpha[:, None]
@@ -549,14 +535,7 @@ def _geomloss_grad_sqeuclid_large_d_impl(
                 vals = (g - cost) * inv_eps + logb
             # Out-of-bounds columns already have logb=-inf from the masked load.
 
-            block_max = tl.max(vals, axis=1)
-            new_m = tl.maximum(m_i, block_max)
-            if USE_EXP2:
-                alpha = tl.exp2(m_i - new_m)
-                w = tl.exp2(vals - new_m[:, None])
-            else:
-                alpha = tl.exp(m_i - new_m)
-                w = tl.exp(vals - new_m[:, None])
+            new_m, alpha, w = _online_softmax_rescale(vals, m_i, USE_EXP2)
 
             l_i = l_i * alpha + tl.sum(w, axis=1)
 
@@ -714,14 +693,7 @@ def _geomloss_grad_sqeuclid_large_d_impl(
             vals = (f - cost) * inv_eps + loga
         # Out-of-bounds rows already have loga=-inf from the masked load.
 
-        block_max = tl.max(vals, axis=0)
-        new_m = tl.maximum(m_j, block_max)
-        if USE_EXP2:
-            alpha = tl.exp2(m_j - new_m)
-            w = tl.exp2(vals - new_m[None, :])
-        else:
-            alpha = tl.exp(m_j - new_m)
-            w = tl.exp(vals - new_m[None, :])
+        new_m, alpha, w = _online_softmax_rescale_axis0(vals, m_j, USE_EXP2)
 
         l_j = l_j * alpha + tl.sum(w, axis=0)
 

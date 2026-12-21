@@ -19,15 +19,16 @@ import triton.language as tl
 
 from ._common import (
     _apply_mat_autotune_configs,
+    _apply_mat_prune_configs,
     _cache_key_bucket,
     _default_block_sizes,
     _validate_device,
 )
-from ._triton_helpers import _tiled_dot
+from ._triton_helpers import _online_softmax_rescale
 
 
 # =============================================================================
-# Mat5 kernel: compute (-4*cs/eps) * sum_j P_ij (A_i . y_j) y_j
+# Mat5 kernel: compute (-4*cs²/eps) * sum_j P_ij (A_i . y_j) y_j
 # =============================================================================
 
 
@@ -77,7 +78,7 @@ def _mat5_axis1_kernel(
     f = tl.load(f_ptr + offs_m * stride_f, mask=mask_m, other=0.0).to(tl.float32)
     x2 = tl.load(x2_ptr + offs_m * stride_x2, mask=mask_m, other=0.0).to(tl.float32)
 
-    offs_d = tl.arange(0, BLOCK_D)
+    offs_d = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
     mask_d = offs_d < D
 
     m_i = tl.full([BLOCK_M], -float("inf"), tl.float32)
@@ -132,15 +133,7 @@ def _mat5_axis1_kernel(
             logits = (f[:, None] + g[None, :] - cost) * inv_eps
         logits = tl.where(mask_n[None, :], logits, -float("inf"))
 
-        block_max = tl.max(logits, axis=1)
-        new_m = tl.maximum(m_i, block_max)
-        if USE_EXP2:
-            alpha = tl.exp2(m_i - new_m)
-            w = tl.exp2(logits - new_m[:, None])
-        else:
-            alpha = tl.exp(m_i - new_m)
-            w = tl.exp(logits - new_m[:, None])
-
+        new_m, alpha, w = _online_softmax_rescale(logits, m_i, USE_EXP2)
         tmp = w * dot_ay
 
         o = o * alpha[:, None]
@@ -169,38 +162,19 @@ def _mat5_axis1_kernel(
 
 
 def _mat5_prune_configs(configs, named_args, **kwargs):
-    """Prune mat5 autotune configs to valid range for given D.
-
-    The mat5 kernel does NOT tile along the D dimension (only 1D grid),
-    so it requires BLOCK_D >= D to process all feature dimensions.
-
-    Also prunes excessively large BLOCK_D configs (BLOCK_D > 4*D) to:
-    - Reduce compile time on first run
-    - Avoid OutOfResources on smaller GPUs with limited shared memory
-    """
-    D = named_args.get("D", 64)
-    # Lower bound: BLOCK_D must be >= D (kernel doesn't tile over D)
-    # Upper bound: BLOCK_D should be <= 4*D (avoid wasteful configs)
-    #   Exception: always allow at least one config (minimum BLOCK_D that fits)
-    min_valid_block_d = D
-    max_block_d = max(D * 4, 128)  # At least allow BLOCK_D=128 for small D
-
-    pruned = [
-        cfg for cfg in configs
-        if min_valid_block_d <= cfg.kwargs.get("BLOCK_D", 16) <= max_block_d
-    ]
-
-    # Safety: if all configs pruned (shouldn't happen), keep smallest valid ones
-    if not pruned:
-        pruned = [cfg for cfg in configs if cfg.kwargs.get("BLOCK_D", 16) >= D]
-
-    return pruned
+    """Avoid repeating the full two dot products for very narrow output tiles."""
+    candidates = _apply_mat_prune_configs(configs, named_args, **kwargs)
+    d = kwargs.get("D", named_args.get("D"))
+    # The second grid dimension handles widths beyond one tile, including
+    # widths larger than any available BLOCK_D.
+    preferred = [cfg for cfg in candidates if cfg.kwargs["BLOCK_D"] >= min(64, d)]
+    return preferred or candidates
 
 
 # Create autotuned version of mat5 kernel with config pruning
 _mat5_axis1_kernel_autotune = triton.autotune(
     configs=_apply_mat_autotune_configs(),
-    key=["CACHE_KEY_N", "CACHE_KEY_M", "D"],  # Include D in key since BLOCK_D must >= D
+    key=["CACHE_KEY_N", "CACHE_KEY_M", "D"],
     prune_configs_by={"early_config_prune": _mat5_prune_configs},
 )(_mat5_axis1_kernel)
 
@@ -301,8 +275,10 @@ def apply_plan_vec_sqeuclid(
     beta = cost_scale * (y.float() ** 2).sum(dim=1)
 
     # Convert OTT potentials to FlashStyle shifted potentials
-    f_hat = f.float() - eps * log_a - alpha
-    g_hat = g.float() - eps * log_b - beta
+    # At zero mass the standard potential cannot be recovered from the OTT
+    # value. A finite shifted placeholder leaves that row or column masked.
+    f_hat = (f.float() - eps * log_a - alpha).masked_fill(log_a == -torch.inf, 0.)
+    g_hat = (g.float() - eps * log_b - beta).masked_fill(log_b == -torch.inf, 0.)
 
     # Call FlashStyle kernel
     return apply_plan_vec_flashstyle(
@@ -428,8 +404,10 @@ def apply_plan_mat_sqeuclid(
     beta = cost_scale * (y.float() ** 2).sum(dim=1)
 
     # Convert OTT potentials to FlashStyle shifted potentials
-    f_hat = f.float() - eps * log_a - alpha
-    g_hat = g.float() - eps * log_b - beta
+    # At zero mass the standard potential cannot be recovered from the OTT
+    # value. A finite shifted placeholder leaves that row or column masked.
+    f_hat = (f.float() - eps * log_a - alpha).masked_fill(log_a == -torch.inf, 0.)
+    g_hat = (g.float() - eps * log_b - beta).masked_fill(log_b == -torch.inf, 0.)
 
     # Call FlashStyle kernel
     return apply_plan_mat_flashstyle(
@@ -470,7 +448,7 @@ def mat5_sqeuclid(
     allow_tf32: bool = False,
     autotune: bool = True,
 ) -> torch.Tensor:
-    """Compute Mat5 term for HVP: Mat5 = (-4*cost_scale/eps) * sum_j P_ij (A_i.y_j) y_j.
+    """Compute Mat5 term for HVP: Mat5 = (-4*cost_scale²/eps) * sum_j P_ij (A_i.y_j) y_j.
 
     Args:
         autotune: If True (default), use autotuned kernel configs for best performance.
@@ -490,6 +468,11 @@ def mat5_sqeuclid(
     if d != d2 or A.shape != (n, d):
         raise ValueError("Shapes must satisfy x:(n,d), y:(m,d), A:(n,d).")
 
+    if min(n, m, d) <= 0 or f.shape != (n,) or g.shape != (m,):
+        raise ValueError("Mat5 requires nonempty clouds and one potential per point.")
+    if (x2 is not None and x2.shape != (n,)) or (y2 is not None and y2.shape != (m,)):
+        raise ValueError("Mat5 needs one squared norm per point.")
+    x, y = x.float(), y.float()
     eps_f = float(eps)
     x2 = (x.float() * x.float()).sum(dim=1).contiguous() if x2 is None else x2.float().contiguous()
     y2 = (y.float() * y.float()).sum(dim=1).contiguous() if y2 is None else y2.float().contiguous()
@@ -508,18 +491,21 @@ def mat5_sqeuclid(
 
     if not use_autotune:
         if block_m is None or block_n is None or block_k is None:
-            block_m, block_n, block_k = _default_block_sizes(n, m, d)
+            bm, bn, bk = _default_block_sizes(n, m, d)
+            block_m = min(64, bm) if block_m is None else block_m
+            block_n = min(64, bn) if block_n is None else block_n
+            block_k = bk if block_k is None else block_k
         if block_k < 16:
             block_k = 16
 
-    block_d = max(16, 1 << (int(d) - 1).bit_length())
+    block_d = min(64, max(16, triton.next_power_of_2(d)))
 
     out = torch.empty((n, d), device=x.device, dtype=torch.float32)
     scale = -4.0 * cost_scale**2 / eps_f
 
     if use_autotune:
         def grid(meta):
-            return (triton.cdiv(n, meta["BLOCK_M"]),)
+            return (triton.cdiv(n, meta["BLOCK_M"]), triton.cdiv(d, meta["BLOCK_D"]))
         _mat5_axis1_kernel_autotune[grid](
             x, y, f, g, A, x2, y2, out,
             n, m,
@@ -539,7 +525,7 @@ def mat5_sqeuclid(
             ALLOW_TF32=allow_tf32,
         )
     else:
-        grid = (triton.cdiv(n, block_m),)
+        grid = (triton.cdiv(n, block_m), triton.cdiv(d, block_d))
         _mat5_axis1_kernel[grid](
             x, y, f, g, A, x2, y2, out,
             n, m,
