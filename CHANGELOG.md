@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.4.2
+
+### FlashSinkhorn 2
+
+- Continue coarse refinement while the marginal error proxy is decreasing, even if progress is
+  below 1% per batch. Check every 64 updates. Stop after two consecutive checks at or below
+  `tol / 2`, three consecutive comparisons without a decrease, or 65,536 extra updates.
+  The fine stage keeps its separate 1% stall check and work budget, with a ceiling of 8,192 updates.
+- Inspect `continuation_stop`, `continuation_D`, `continuation_cap` and `continuation_updates` on
+  `MultiscaleInfo`. Invalid continuation statistics roll back the potentials and retain the work count.
+- Confirm candidate potentials on the full support for small problems and on fresh stratified
+  samples for large ones. Large-problem checks remain empirical. For debiased costs,
+  `last_multiscale_info` still describes the cross solve. Use `last_multiscale_result.all_accepted`
+  for the combined outcome. FS2 remains forward-only.
+
+### Dense transport and differentiation
+
+- Fix missing high-dimensional HVP columns, half-cost implicit gradients and inconsistent
+  marginal weights across CG backends. Recompute the residual on the solved subspace and
+  report the full residual separately.
+- The default HVP preconditioner is now `"auto"`. Eligible balanced streaming solves can retry
+  in tiled FP64 within the original iteration budget. Set `hvp_preconditioner="none"` to stay
+  on the unpreconditioned FP32 path. A retry can increase runtime.
+- Add `stop_mode="marginal_l1"` and `"marginal_linf"` for balanced OT. Validate weights, labels,
+  iteration settings and incompatible schedules. For alternating updates, set
+  `use_epsilon_scaling=False` with fixed `eps` and `n_iters`. This backend rejects `eps_list`.
+- Improve large-reach values and gradients, zero-weight handling, non-contiguous plan
+  applications and c-transform accuracy under translation. Dense TF32 rounding now applies
+  to centred FP16 and BF16 inputs after promotion. Returned potentials are detached.
+- Distinguish out-of-memory results from unavailable dependencies, compilation errors and
+  missing or unconverged benchmark measurements.
+
 ## 0.4.1
 
 - Correct unbalanced and semi-unbalanced OT values and derivatives, including half-cost scaling and convergence
@@ -20,5 +52,5 @@
 Dense costs and weight gradients assume probability input weights. With `normalize=False`, each input measure
 must already sum to one; arbitrary input mass totals remain unsupported for these outputs.
 
-Version 0.4.1 is available on [PyPI](https://pypi.org/project/flash-sinkhorn/0.4.1/), GitHub `main`, and the
-[Hugging Face Kernels Hub](https://huggingface.co/kernels/yexf308/flash-sinkhorn/tree/v1).
+Version 0.4.1 is archived on [PyPI](https://pypi.org/project/flash-sinkhorn/0.4.1/)
+and [GitHub](https://github.com/ot-triton-lab/flash-sinkhorn/releases/tag/v0.4.1).

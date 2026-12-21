@@ -16,6 +16,13 @@ for large balanced 3-D point clouds. This backend (`backend="multiscale"`) retur
 forward costs or detached potentials. It does not support gradients or
 Hessian-vector products (HVPs).
 
+Python package version **0.4.2** uses Hub API version `1`. Its FS2 solver continues
+coarse updates while the marginal error proxy is still decreasing, up to 65,536
+extra updates. Fine refinement has its own stall check and an 8,192-update limit.
+Check `loss.last_multiscale_result.all_accepted` after a multiscale solve.
+See the [release notes](https://github.com/ot-triton-lab/flash-sinkhorn/blob/v0.4.2/CHANGELOG.md)
+for the stopping rules and the dense HVP changes.
+
 Source code, documentation, and issues live in the GitHub repository:
 [ot-triton-lab/flash-sinkhorn](https://github.com/ot-triton-lab/flash-sinkhorn).
 

@@ -17,7 +17,8 @@ and the multiscale, block-sparse method of [FlashSinkhorn 2](https://arxiv.org/a
 Dense backends support balanced and relaxed-marginal OT, gradients, supported Hessian-vector products,
 and transport-plan application. A streaming c-transform supports semi-dual objectives.
 
-**v0.4.1:** OT/derivative corrections, TF32 coordinate rounding and 15 Jupyter notebooks.
+**v0.4.2** fixes high-dimensional Hessian-vector products, adds marginal stopping checks
+for balanced OT, and extends FS2 refinement for tighter tolerances.
 [Release notes](https://github.com/ot-triton-lab/flash-sinkhorn/blob/main/CHANGELOG.md).
 
 ## Install
@@ -90,7 +91,8 @@ flash_sinkhorn = get_kernel("yexf308/flash-sinkhorn", version=1)
 loss = flash_sinkhorn.SamplesLoss(blur=0.1, half_cost=True, debias=True)
 ```
 
-Hub API version `1` contains Python package version `0.4.1`.
+The Hub uses API version `1`. This release has Python package version `0.4.2`.
+Check `flash_sinkhorn.__version__` after loading.
 
 ## Citation
 
