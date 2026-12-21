@@ -106,12 +106,14 @@ def _online_softmax_rescale(
     """
     block_max = tl.max(vals, axis=1)
     new_m = tl.maximum(m_i, block_max)
+    # An empty prefix must contribute zero and keep its running max at -inf.
+    shift = tl.where(new_m == -float("inf"), 0.0, new_m)
     if USE_EXP2:
-        alpha = tl.exp2(m_i - new_m)
-        w = tl.exp2(vals - new_m[:, None])
+        alpha = tl.exp2(m_i - shift)
+        w = tl.exp2(vals - shift[:, None])
     else:
-        alpha = tl.exp(m_i - new_m)
-        w = tl.exp(vals - new_m[:, None])
+        alpha = tl.exp(m_i - shift)
+        w = tl.exp(vals - shift[:, None])
     return new_m, alpha, w
 
 
@@ -138,12 +140,14 @@ def _online_softmax_rescale_axis0(
     """
     block_max = tl.max(vals, axis=0)
     new_m = tl.maximum(m_j, block_max)
+    # An empty prefix must contribute zero and keep its running max at -inf.
+    shift = tl.where(new_m == -float("inf"), 0.0, new_m)
     if USE_EXP2:
-        alpha = tl.exp2(m_j - new_m)
-        w = tl.exp2(vals - new_m[None, :])
+        alpha = tl.exp2(m_j - shift)
+        w = tl.exp2(vals - shift[None, :])
     else:
-        alpha = tl.exp(m_j - new_m)
-        w = tl.exp(vals - new_m[None, :])
+        alpha = tl.exp(m_j - shift)
+        w = tl.exp(vals - shift[None, :])
     return new_m, alpha, w
 
 

@@ -3,7 +3,8 @@ Millions of 3-D points: the multiscale backend
 ==============================================
 
 **When to use:** balanced OT between 3-D point clouds of a million points or more, when you need the value or the
-potentials. The multiscale backend is forward only: it returns no gradients.
+potentials. FlashSinkhorn 2 (FS2, `backend="multiscale"`) is forward-only. It does not support gradients
+or Hessian-vector products (HVPs).
 
 **What you will see:** a sphere shell and a torus of 1,000,000 points each, the potential on the shell, where 300
 random shell points are sent, and how the time grows with the number of points for the dense symmetric backend

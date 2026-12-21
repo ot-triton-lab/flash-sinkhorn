@@ -22,6 +22,7 @@ class CGInfo:
     cg_iters: int
     cg_residual: float
     cg_initial_residual: float
+    breakdown: str = ""
 
 
 def conjugate_gradient(
@@ -83,15 +84,17 @@ def conjugate_gradient(
 
     init_res = float(torch.linalg.norm(r).detach().cpu())
     tol = max(atol, rtol * init_res)
-    if init_res <= tol:  # x0 already solves the system (for instance a zero right-hand side)
+    if math.isfinite(init_res) and init_res <= tol:  # x0 already solves the system (for instance a zero right-hand side)
         return x, CGInfo(cg_converged=True, cg_iters=0, cg_residual=init_res, cg_initial_residual=init_res)
 
-    cg_converged = False
+    breakdown = ""
     iters = int(max_iter)
     for it in range(int(max_iter)):
         Ap = matvec(p)
         denom = torch.dot(p, Ap)
-        if denom.abs() == 0:
+        curvature = float(denom)
+        if not math.isfinite(curvature) or curvature <= 0:
+            breakdown = "nonfinite curvature" if not math.isfinite(curvature) else "nonpositive curvature"
             iters = it
             break
         alpha = rz_old / denom
@@ -106,7 +109,6 @@ def conjugate_gradient(
         if res <= tol:
             r = b - matvec(x)  # confirm on the true residual
             if float(torch.linalg.norm(r).detach().cpu()) <= tol:
-                cg_converged = True
                 iters = it + 1
                 break
             restart = True  # the recursive residual drifted: restart from the true one
@@ -122,7 +124,8 @@ def conjugate_gradient(
 
     true_res = float(torch.linalg.norm(b - matvec(x)).detach().cpu())
     return x, CGInfo(
-        cg_converged=cg_converged or true_res <= tol,
+        cg_converged=not breakdown and math.isfinite(true_res) and true_res <= tol,
+        breakdown=breakdown,
         cg_iters=iters,
         cg_residual=true_res,
         cg_initial_residual=init_res,
@@ -177,33 +180,12 @@ def _solve_trust_region_boundary(
     xp = torch.dot(x, p).item()
     pp = torch.dot(p, p).item()
 
-    # Quadratic: pp * τ² + 2*xp * τ + (xx - δ²) = 0
-    a = pp
-    b = 2 * xp
-    c = xx - delta * delta
-
-    discriminant = b * b - 4 * a * c
-    if discriminant < 0:
-        # Shouldn't happen if ||x|| < delta, but handle gracefully
-        return delta / math.sqrt(pp + 1e-10)
-
-    sqrt_disc = math.sqrt(discriminant)
-
-    # Two roots: (-b ± sqrt_disc) / (2a)
-    tau1 = (-b + sqrt_disc) / (2 * a + 1e-10)
-    tau2 = (-b - sqrt_disc) / (2 * a + 1e-10)
-
-    # We want the positive root (going forward along p)
-    # If both positive, take the smaller one (first intersection)
-    if tau1 > 0 and tau2 > 0:
-        return min(tau1, tau2)
-    elif tau1 > 0:
-        return tau1
-    elif tau2 > 0:
-        return tau2
-    else:
-        # Both non-positive, shouldn't happen
-        return abs(tau1)
+    if pp <= 0:
+        raise ValueError("A nonzero direction is required to reach the boundary.")
+    gap = max(0., delta * delta - xx)
+    root = math.sqrt(xp * xp + pp * gap)
+    # Rationalize the root when the direction points toward the nearby boundary.
+    return gap / (root + xp) if xp > 0 else (root - xp) / pp
 
 
 def steihaug_cg(
@@ -242,7 +224,7 @@ def steihaug_cg(
     rtol, atol : float
         Convergence tolerances
     neg_curv_tol : float
-        Threshold for detecting negative curvature (pAp < neg_curv_tol)
+        Threshold on the Rayleigh quotient dᵀHd / dᵀd.
 
     Returns
     -------
@@ -258,9 +240,8 @@ def steihaug_cg(
 
     Nocedal & Wright, "Numerical Optimization", Algorithm 7.2.
     """
-    device = grad.device
-    dtype = grad.dtype
-    n = grad.numel()
+    if not math.isfinite(delta) or delta <= 0 or neg_curv_tol < 0:
+        raise ValueError("delta must be finite and positive and neg_curv_tol nonnegative.")
 
     # Initialize
     p = torch.zeros_like(grad)  # Current solution
@@ -272,7 +253,7 @@ def steihaug_cg(
     tol = max(atol, rtol * init_res)
 
     # Handle zero gradient (already at stationary point)
-    if r_norm < tol:
+    if r_norm <= tol:
         return p, SteihaugCGInfo(
             converged=True,
             iters=0,
@@ -291,7 +272,7 @@ def steihaug_cg(
         dHd = torch.dot(d, Hd).item()
 
         # Check for negative curvature
-        if dHd <= neg_curv_tol:
+        if dHd <= neg_curv_tol * torch.dot(d, d).item():
             neg_curv_detected = True
             # Move to trust region boundary in direction d
             tau = _solve_trust_region_boundary(p, d, delta)
@@ -342,7 +323,7 @@ def steihaug_cg(
         r_norm = torch.linalg.norm(r).item()
 
         # Check convergence
-        if r_norm < tol:
+        if r_norm <= tol:
             Hp = hvp_fn(p)
             pred_red = -torch.dot(grad, p).item() - 0.5 * torch.dot(p, Hp).item()
 

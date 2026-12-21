@@ -18,6 +18,8 @@ import torch.testing
 from flash_sinkhorn.c_transform import c_transform_fwd, c_transform_cost
 from flash_sinkhorn.multiscale._preprocess import round_to_tf32
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
 
 # =============================================================================
 # Helpers
@@ -284,7 +286,9 @@ def test_tf32_matches_float64_on_the_rounded_points():
 
     c_values, idx = c_transform_fwd(x, y, psi, cost_scale=0.5, allow_tf32=True)
 
-    vals = 0.5 * torch.cdist(round_to_tf32(x).double(), round_to_tf32(y).double()) ** 2 - psi.double()
+    origin = 0.5 * x.mean(0) + 0.5 * y.mean(0)
+    xr, yr = round_to_tf32(x - origin), round_to_tf32(y - origin)
+    vals = 0.5 * torch.cdist(xr.double(), yr.double()) ** 2 - psi.double()
     best, second = vals.topk(2, dim=1, largest=False).values.unbind(dim=1)
     resolvable = second - best > 1e-6  # leave out near-ties that fp32 cannot order
     assert torch.equal(idx[resolvable], vals.argmin(dim=1)[resolvable])
@@ -366,3 +370,31 @@ def test_weight_requires_grad_guard():
     b_bad = torch.ones(20, device="cuda", requires_grad=True)
     with pytest.raises(ValueError, match="b must not require grad"):
         c_transform_cost(x, y, psi, b=b_bad)
+
+
+@pytest.mark.parametrize("offset", [0., 10000.])
+@pytest.mark.parametrize("tf32", [False, True])
+def test_outliers_preserve_nearby_distances_and_gradients(offset, tf32):
+    x = torch.tensor([[offset]], device="cuda", requires_grad=True)
+    y = x.new_tensor([[2.], [1.], [2.**28], [2.**28]]) + offset
+    psi = x.new_zeros(4, requires_grad=True)
+    opts = dict(allow_tf32=tf32, autotune=False)
+    values, idx = c_transform_fwd(x, y, psi, **opts)
+    dx, dp = torch.autograd.grad(c_transform_cost(x, y, psi, **opts), (x, psi))
+    torch.testing.assert_close(values, x.new_tensor([1.]))
+    assert idx.item() == 1
+    torch.testing.assert_close(dx, x.new_tensor([[-2.]]))
+    torch.testing.assert_close(dp, x.new_tensor([.25, -.75, .25, .25]))
+
+
+@pytest.mark.parametrize("tf32", [False, True])
+def test_fp64_offset_preserves_nearby_sites(tf32):
+    x = torch.tensor([[1e8]], device="cuda", dtype=torch.float64, requires_grad=True)
+    y = x.new_tensor([[1e8 + 2], [1e8 + 1]])
+    psi = x.new_zeros(2, requires_grad=True)
+    opts = dict(allow_tf32=tf32, autotune=False)
+    value, idx = c_transform_fwd(x, y, psi, **opts)
+    dx, dp = torch.autograd.grad(c_transform_cost(x, y, psi, **opts), (x, psi))
+    assert value.item() == 1. and idx.item() == 1
+    torch.testing.assert_close(dx, x.new_tensor([[-2.]]))
+    torch.testing.assert_close(dp, x.new_tensor([.5, -.5]))

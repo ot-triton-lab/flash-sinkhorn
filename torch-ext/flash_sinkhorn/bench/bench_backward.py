@@ -71,12 +71,14 @@ import csv
 import ctypes
 import gc
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from functools import partial
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 import torch
+
+from flash_sinkhorn.bench._results import Measurement, check_finite, measured
 
 
 def _preload_cuda_libs() -> None:
@@ -119,18 +121,16 @@ def _set_tf32(enabled: bool) -> None:
 
 
 @dataclass
-class BackwardResult:
-    """Backward pass timing result."""
-    method: str
-    n: int
-    m: int
-    d: int
-    eps: float
-    forward_ms: float
-    backward_ms: float
-    total_ms: float
-    peak_memory_mb: float  # Peak GPU memory during grad evaluation
-    oom: bool
+class BackwardResult(Measurement):
+    forward_ms: Optional[float] = None
+    backward_ms: Optional[float] = None
+    total_ms: Optional[float] = None
+    peak_memory_mb: Optional[float] = None
+    oom: bool = False
+    status: str = "ok"
+    error_type: str = ""
+    error_message: str = ""
+    requested_iterations: Optional[int] = None
 
 
 @dataclass
@@ -152,7 +152,8 @@ def bench_with_stats(
     rep: int = 50,
 ) -> float:
     """Benchmark and return mean time in ms."""
-    for _ in range(warmup):
+    check_finite(fn())
+    for _ in range(max(0, warmup - 1)):
         fn()
     torch.cuda.synchronize()
 
@@ -169,6 +170,7 @@ def bench_with_stats(
     return sum(times) / len(times)
 
 
+@measured(BackwardResult, "flash_{backend}")
 def bench_flashsinkhorn_backward(
     n: int, m: int, d: int, eps: float, n_iters: int,
     device: torch.device, warmup: int, rep: int,
@@ -225,25 +227,22 @@ def bench_flashsinkhorn_backward(
     method_name = f"flash_{backend}"
     grad_inputs = (x,) if grad == "x" else (x, y)
 
-    try:
-        def run_grad() -> None:
-            """Run forward + backward (end-to-end gradient evaluation)."""
-            loss = loss_fn(a, x, b, y)
-            torch.autograd.grad(loss, grad_inputs, retain_graph=False, create_graph=False)
+    def run_grad():
+        """Run forward + backward (end-to-end gradient evaluation)."""
+        loss = loss_fn(a, x, b, y)
+        return loss, torch.autograd.grad(loss, grad_inputs, retain_graph=False, create_graph=False)
 
-        # Measure peak memory during grad evaluation
-        torch.cuda.reset_peak_memory_stats(device)
-        total_ms = bench_with_stats(run_grad, warmup, rep)
-        peak_memory_mb = torch.cuda.max_memory_allocated(device) / 1e6
+    # Measure peak memory during grad evaluation
+    torch.cuda.reset_peak_memory_stats(device)
+    total_ms = bench_with_stats(run_grad, warmup, rep)
+    peak_memory_mb = torch.cuda.max_memory_allocated(device) / 1e6
 
-        # Report forward_ms=-1, backward_ms=-1 (N/A) since we only measure total
-        # Forward-only timing is available in bench_forward.py
-        return BackwardResult(method_name, n, m, d, eps, -1.0, -1.0, total_ms, peak_memory_mb, oom=False)
-
-    except torch.cuda.OutOfMemoryError:
-        return BackwardResult(method_name, n, m, d, eps, 0, 0, 0, 0, oom=True)
+    # Forward-only timing is available in bench_forward.py
+    return BackwardResult(method_name, n, m, d, eps, None, None, total_ms, peak_memory_mb, oom=False)
 
 
+
+@measured(BackwardResult, "geomloss_{backend}")
 def bench_geomloss_backward(
     n: int, m: int, d: int, eps: float, n_iters: int,
     device: torch.device, warmup: int, rep: int,
@@ -261,10 +260,7 @@ def bench_geomloss_backward(
     The detach pattern (x, y.detach()) prevents gradients flowing through the "other" variable,
     which is the correct implementation of envelope theorem gradients.
     """
-    try:
-        from pykeops.torch import generic_logsumexp  # noqa: F401
-    except ImportError:
-        return BackwardResult(f"geomloss_{backend}", n, m, d, eps, 0, 0, 0, 0, oom=True)
+    from pykeops.torch import generic_logsumexp  # noqa: F401
 
     from geomloss._legacy.sinkhorn_divergence import log_weights, sinkhorn_cost, sinkhorn_loop
     from geomloss._legacy.sinkhorn_samples import lse_genred, softmin_online
@@ -322,33 +318,26 @@ def bench_geomloss_backward(
 
     grad_inputs = (x,) if grad == "x" else (x, y)
     method_name = f"geomloss_{backend}"
-    try:
-        def run_grad() -> None:
-            """Run forward + backward (end-to-end gradient evaluation)."""
-            loss = _loss()
-            torch.autograd.grad(loss, grad_inputs, retain_graph=False, create_graph=False)
+    def run_grad():
+        """Run forward + backward (end-to-end gradient evaluation)."""
+        loss = _loss()
+        return loss, torch.autograd.grad(loss, grad_inputs, retain_graph=False, create_graph=False)
 
-        # Make sure KeOps is JIT'ed before timed region
-        run_grad()
-        torch.cuda.synchronize()
+    # Make sure KeOps is JIT'ed before timed region
+    run_grad()
+    torch.cuda.synchronize()
 
-        # Measure peak memory during grad evaluation
-        torch.cuda.reset_peak_memory_stats(device)
-        total_ms = bench_with_stats(run_grad, warmup, rep)
-        peak_memory_mb = torch.cuda.max_memory_allocated(device) / 1e6
+    # Measure peak memory during grad evaluation
+    torch.cuda.reset_peak_memory_stats(device)
+    total_ms = bench_with_stats(run_grad, warmup, rep)
+    peak_memory_mb = torch.cuda.max_memory_allocated(device) / 1e6
 
-        # Report forward_ms=-1, backward_ms=-1 (N/A) since we only measure total
-        # Forward-only timing is available in bench_forward.py
-        return BackwardResult(method_name, n, m, d, eps, -1.0, -1.0, total_ms, peak_memory_mb, oom=False)
-
-    except torch.cuda.OutOfMemoryError:
-        return BackwardResult(method_name, n, m, d, eps, 0, 0, 0, 0, oom=True)
-    except Exception as e:
-        # Print actual error for debugging (not OOM)
-        print(f"  [GeomLoss error: {type(e).__name__}: {e}]")
-        return BackwardResult(method_name, n, m, d, eps, 0, 0, 0, 0, oom=True)
+    # Forward-only timing is available in bench_forward.py
+    return BackwardResult(method_name, n, m, d, eps, None, None, total_ms, peak_memory_mb, oom=False)
 
 
+
+@measured(BackwardResult, "geomloss_tensorized")
 def bench_geomloss_tensorized_backward(
     n: int, m: int, d: int, eps: float, n_iters: int,
     device: torch.device, warmup: int, rep: int,
@@ -423,34 +412,29 @@ def bench_geomloss_tensorized_backward(
 
     grad_inputs = (x,) if grad == "x" else (x, y)
 
-    try:
-        def run_grad() -> None:
-            """Run forward + backward (end-to-end gradient evaluation)."""
-            loss = _loss()
-            torch.autograd.grad(loss, grad_inputs, retain_graph=False, create_graph=False)
+    def run_grad():
+        """Run forward + backward (end-to-end gradient evaluation)."""
+        loss = _loss()
+        return loss, torch.autograd.grad(loss, grad_inputs, retain_graph=False, create_graph=False)
 
-        # Reset peak memory BEFORE warmup to capture O(n²) cost matrix allocation
-        torch.cuda.reset_peak_memory_stats(device)
+    # Reset peak memory BEFORE warmup to capture O(n²) cost matrix allocation
+    torch.cuda.reset_peak_memory_stats(device)
 
-        # Warmup before timed region
-        run_grad()
-        torch.cuda.synchronize()
+    # Warmup before timed region
+    run_grad()
+    torch.cuda.synchronize()
 
-        # Capture peak memory after warmup (includes cost matrix allocation)
-        peak_memory_mb = torch.cuda.max_memory_allocated(device) / 1e6
+    # Capture peak memory after warmup (includes cost matrix allocation)
+    peak_memory_mb = torch.cuda.max_memory_allocated(device) / 1e6
 
-        # Time the steady-state execution
-        total_ms = bench_with_stats(run_grad, warmup, rep)
+    # Time the steady-state execution
+    total_ms = bench_with_stats(run_grad, warmup, rep)
 
-        return BackwardResult("geomloss_tensorized", n, m, d, eps, -1.0, -1.0, total_ms, peak_memory_mb, oom=False)
-
-    except torch.cuda.OutOfMemoryError:
-        return BackwardResult("geomloss_tensorized", n, m, d, eps, 0, 0, 0, 0, oom=True)
-    except Exception as e:
-        print(f"  [GeomLoss Tensorized error: {type(e).__name__}: {e}]")
-        return BackwardResult("geomloss_tensorized", n, m, d, eps, 0, 0, 0, 0, oom=True)
+    return BackwardResult("geomloss_tensorized", n, m, d, eps, None, None, total_ms, peak_memory_mb, oom=False)
 
 
+
+@measured(BackwardResult, "ott_jax")
 def bench_ott_jax_backward(
     n: int, m: int, d: int, eps: float, n_iters: int,
     device: torch.device, warmup: int, rep: int,
@@ -478,17 +462,14 @@ def bench_ott_jax_backward(
     Comparing "backward = total - forward" is WRONG for JAX because loss_jit()
     and grad_jit() are separate JIT functions that don't share computation.
 
-    Memory: JAX doesn't expose easy peak memory tracking like PyTorch, so we report 0.
+    JAX peak memory is left unmeasured.
     """
-    try:
-        import jax
-        import jax.numpy as jnp
-        from jax import config as jax_config
-        from ott.geometry import pointcloud
-        from ott.problems.linear import linear_problem
-        from ott.solvers.linear import sinkhorn
-    except ImportError:
-        return None
+    import jax
+    import jax.numpy as jnp
+    from jax import config as jax_config
+    from ott.geometry import pointcloud
+    from ott.problems.linear import linear_problem
+    from ott.solvers.linear import sinkhorn
 
     # Match PyTorch TF32 setting for fair comparison
     jax_precision = "default" if allow_tf32 else "highest"
@@ -540,12 +521,10 @@ def bench_ott_jax_backward(
     def run_forward():
         return jax.block_until_ready(loss_jit(x, y))
 
-    try:
-        # Warmup only the grad function (forward is included in grad_fn)
-        for _ in range(warmup):
-            run()
-    except Exception:
-        return BackwardResult("ott_jax", n, m, d, eps, 0, 0, 0, 0, oom=True)
+    # Warmup only the grad function (forward is included in grad_fn)
+    check_finite(run())
+    for _ in range(max(0, warmup - 1)):
+        run()
 
     # Time only the grad function - it includes forward pass internally.
     # DO NOT measure forward separately: JAX's grad_fn is a fused JIT function
@@ -557,9 +536,7 @@ def bench_ott_jax_backward(
         total_times.append((time.perf_counter() - start) * 1000)
 
     total_ms = sum(total_times) / len(total_times)
-    # Report forward_ms and backward_ms as -1 to indicate "N/A" (cannot separate)
-    # JAX doesn't expose easy peak memory tracking; report 0
-    return BackwardResult("ott_jax", n, m, d, eps, -1.0, -1.0, total_ms, 0, oom=False)
+    return BackwardResult("ott_jax", n, m, d, eps, None, None, total_ms, None, oom=False)
 
 
 def run_backward_benchmark(
@@ -604,8 +581,8 @@ def run_backward_benchmark(
             res = bench_flashsinkhorn_backward(n, n, d, eps, n_iters, device, warmup, rep, grad=grad, backend="symmetric", allow_tf32=allow_tf32)
             results.append(res)
             if verbose:
-                if res.oom:
-                    print(f"  Flash (symmetric):     OOM")
+                if res.status != "ok":
+                    print(f"  Flash (symmetric):     {res.status}")
                 else:
                     print(f"  Flash (symmetric):     total={res.total_ms:.2f}ms")
         elif verbose:
@@ -616,8 +593,8 @@ def run_backward_benchmark(
             res = bench_flashsinkhorn_backward(n, n, d, eps, n_iters, device, warmup, rep, grad=grad, backend="alternating", allow_tf32=allow_tf32)
             results.append(res)
             if verbose:
-                if res.oom:
-                    print(f"  Flash (alternating):   OOM")
+                if res.status != "ok":
+                    print(f"  Flash (alternating):   {res.status}")
                 else:
                     print(f"  Flash (alternating):   total={res.total_ms:.2f}ms")
         elif verbose:
@@ -628,8 +605,8 @@ def run_backward_benchmark(
             res = bench_geomloss_backward(n, n, d, eps, n_iters, device, warmup, rep, "online", grad=grad)
             results.append(res)
             if verbose:
-                if res.oom:
-                    print(f"  GeomLoss KeOps:        OOM")
+                if res.status != "ok":
+                    print(f"  GeomLoss KeOps:        {res.status}")
                 else:
                     print(f"  GeomLoss KeOps:        total={res.total_ms:.2f}ms")
         elif verbose:
@@ -640,8 +617,8 @@ def run_backward_benchmark(
             res = bench_geomloss_tensorized_backward(n, n, d, eps, n_iters, device, warmup, rep, grad=grad)
             results.append(res)
             if verbose:
-                if res.oom:
-                    print(f"  GeomLoss Tensorized:   OOM")
+                if res.status != "ok":
+                    print(f"  GeomLoss Tensorized:   {res.status}")
                 else:
                     print(f"  GeomLoss Tensorized:   total={res.total_ms:.2f}ms")
         elif verbose and include_tensorized and n > max_dense_size:
@@ -653,8 +630,8 @@ def run_backward_benchmark(
             if res:
                 results.append(res)
                 if verbose:
-                    if res.oom:
-                        print(f"  OTT-JAX:               OOM")
+                    if res.status != "ok":
+                        print(f"  OTT-JAX:               {res.status}")
                     else:
                         print(f"  OTT-JAX:               total={res.total_ms:.2f}ms")
             elif verbose:
@@ -671,7 +648,7 @@ def run_backward_benchmark(
 def save_results_csv(results: List[BackwardResult], output_path: Path) -> None:
     """Save results to CSV, merging with existing data if file exists.
 
-    Uses (method, n, d) as the unique key. New results overwrite existing ones
+    Uses (method, n, m, d, eps, requested iterations) as the unique key. New results overwrite existing ones
     with the same key, allowing incremental benchmark runs.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -682,33 +659,19 @@ def save_results_csv(results: List[BackwardResult], output_path: Path) -> None:
         with open(output_path, "r", newline="") as f:
             reader = csv.DictReader(f)
             for row in reader:
-                key = (row["method"], int(row["n"]), int(row["d"]))
+                key = (row["method"], int(row["n"]), int(row["m"]), int(row["d"]), float(row["eps"]),
+                       row.get("requested_iterations", ""))
                 existing_results[key] = row
         print(f"  Loaded {len(existing_results)} existing results from {output_path}")
 
     # Convert new results to dict format and merge
     for r in results:
-        key = (r.method, r.n, r.d)
-        if r.oom:
-            existing_results[key] = {
-                "method": r.method, "n": r.n, "m": r.m, "d": r.d, "eps": r.eps,
-                "forward_ms": "OOM", "backward_ms": "OOM", "total_ms": "OOM",
-                "peak_memory_mb": "OOM", "oom": True
-            }
-        else:
-            fwd_str = "N/A" if r.forward_ms < 0 else f"{r.forward_ms:.3f}"
-            bwd_str = "N/A" if r.backward_ms < 0 else f"{r.backward_ms:.3f}"
-            existing_results[key] = {
-                "method": r.method, "n": r.n, "m": r.m, "d": r.d, "eps": r.eps,
-                "forward_ms": fwd_str, "backward_ms": bwd_str,
-                "total_ms": f"{r.total_ms:.3f}", "peak_memory_mb": f"{r.peak_memory_mb:.1f}",
-                "oom": False
-            }
+        key = (r.method, r.n, r.m, r.d, r.eps, str(r.requested_iterations or ""))
+        existing_results[key] = r.record()
 
     # Write merged results
     with open(output_path, "w", newline="") as f:
-        fieldnames = ["method", "n", "m", "d", "eps", "forward_ms", "backward_ms",
-                      "total_ms", "peak_memory_mb", "oom"]
+        fieldnames = [field.name for field in fields(BackwardResult)] + ["git_sha", "package_source"]
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         # Sort by (d, n, method) for consistent output
@@ -752,7 +715,7 @@ def print_summary(results: List[BackwardResult]) -> None:
             if method == "geomloss_tensorized" and not has_tensorized:
                 continue
             match = [r for r in results if r.n == n and r.method == method]
-            if match and not match[0].oom:
+            if match and match[0].status == "ok":
                 r = match[0]
                 print(f"  {r.total_ms:>9.1f}ms", end="")
                 if method == "flash_symmetric":
@@ -766,7 +729,7 @@ def print_summary(results: List[BackwardResult]) -> None:
                 elif method == "ott_jax":
                     ott_total = r.total_ms
             else:
-                print(f"  {'OOM/N/A':>12s}", end="")
+                print(f"  {match[0].status if match else 'N/A':>12s}", end="")
 
         # Speedup: flash_symmetric vs GeomLoss KeOps
         if flash_symmetric_total and gl_total:

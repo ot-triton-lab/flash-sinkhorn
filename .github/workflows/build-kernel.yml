@@ -1,40 +1,76 @@
-name: Build and publish kernel
+name: Test, build and publish kernel
 
 on:
+  pull_request:
   push:
     branches: [main]
     paths:
       - "torch-ext/**"
+      - "tests/**"
+      - "pyproject.toml"
       - "build.toml"
       - "flake.nix"
       - "flake.lock"
       - "CARD.md"
+      - ".github/scripts/publish.py"
       - ".github/workflows/build-kernel.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  cpu:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CUDA_VISIBLE_DEVICES: ""
     steps:
-      - uses: actions/checkout@v4
-      - name: Build and publish with Hugging Face Jobs
-        uses: huggingface/kernel-builder-job@main
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          token: ${{ secrets.HF_TOKEN }}
-          namespace: yexf308
-          flavor: cpu-xl
-          timeout: "21600"
-          script: |
-            # HF Jobs enables shell tracing by default. Disable it before
-            # exporting the token so that it is never printed in job logs.
-            set +x
-            export HF_TOKEN="${{ secrets.HF_TOKEN }}"
-            export GIT_LFS_SKIP_SMUDGE=1
-            git clone "${{ github.server_url }}/${{ github.repository }}" kernel
-            cd kernel
-            git checkout "${{ github.sha }}"
-            builder_ref=github:huggingface/kernels/c212e38db005a95ef905858bdeca7a3c15b607a4
-            nix run "$builder_ref#kernel-builder" -- check-config
-            nix run "$builder_ref#kernel-builder" -- build-and-upload \
-              --max-jobs 4 \
-              --cores 8
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.11"
+      - name: Test the source tree and notebook generator
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cpu"
+          source "$RUNNER_TEMP/cpu/bin/activate"
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e . triton==3.4.0 pytest 'geomloss>=0.3' matplotlib nbclient nbconvert ipykernel
+          python -m pytest -q
+          python examples/_notebooks.py --check
+
+  gpu:
+    needs: cpu
+    # Never run fork PRs on a private runner. Use a fresh, isolated runner for each job.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ vars.FLASH_SINKHORN_GPU_RUNNER || 'gpu' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Require CUDA and run both test directories
+        run: |
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/gpu"
+          source "$RUNNER_TEMP/gpu/bin/activate"
+          python -m pip install -e . pytest 'geomloss>=0.3' matplotlib nbclient nbconvert ipykernel
+          python -c 'import torch, triton; print(torch.__version__, triton.__version__, torch.cuda.get_device_name())'
+          python -m pytest -q
+
+  build:
+    needs: [cpu, gpu]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install the Jobs client
+        run: python3 -m pip install huggingface_hub==1.6.0
+      - name: Submit the tested revision to Hugging Face Jobs
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python3 .github/scripts/publish.py

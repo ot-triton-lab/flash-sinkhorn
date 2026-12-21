@@ -7,6 +7,8 @@ import torch
 
 from flash_sinkhorn import SamplesLoss
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
 
 @pytest.fixture
 def setup_data():

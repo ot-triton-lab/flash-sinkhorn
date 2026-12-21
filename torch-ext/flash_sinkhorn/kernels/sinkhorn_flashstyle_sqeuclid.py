@@ -1086,6 +1086,19 @@ def flashsinkhorn_lse_fused(
     return out
 
 
+def _prepare_labels(x, y, label_x, label_y, matrix):
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1] or not matrix.shape[0]:
+        raise ValueError("label_cost_matrix must be nonempty and square (V, V).")
+    size = matrix.shape[0]
+    for name, labels, count in (("label_x", label_x, len(x)), ("label_y", label_y, len(y))):
+        if labels.shape != (count,) or labels.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"{name} must contain one integer per point.")
+        if not bool(((labels >= 0) & (labels < size)).all()):
+            raise ValueError(f"{name} values must be in [0, {size}).")
+    return (label_x.to(x.device, torch.int32).contiguous(), label_y.to(x.device, torch.int32).contiguous(),
+            matrix.to(x.device, torch.float32).contiguous())
+
+
 def flashsinkhorn_symmetric_step(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -1113,6 +1126,7 @@ def flashsinkhorn_symmetric_step(
     label_cost_matrix: Optional[torch.Tensor] = None,
     lambda_x: float = 1.0,
     lambda_y: float = 0.0,
+    _prepared_labels=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused symmetric Sinkhorn step: computes both f and g updates in ONE kernel.
 
@@ -1185,28 +1199,9 @@ def flashsinkhorn_symmetric_step(
     )
 
     if use_label_cost:
-        # Validate label tensors
-        if label_x.shape[0] != n:
-            raise ValueError(f"label_x must have length n={n}, got {label_x.shape[0]}")
-        if label_y.shape[0] != m:
-            raise ValueError(f"label_y must have length m={m}, got {label_y.shape[0]}")
-        if label_cost_matrix.ndim != 2:
-            raise ValueError("label_cost_matrix must be 2D (V, V)")
-        if label_cost_matrix.shape[0] != label_cost_matrix.shape[1]:
-            raise ValueError("label_cost_matrix must be square (V, V)")
-
-        V = label_cost_matrix.shape[0]
-
-        # Validate label ranges
-        if label_x.max() >= V or label_x.min() < 0:
-            raise ValueError(f"label_x values must be in [0, {V}), got range [{label_x.min()}, {label_x.max()}]")
-        if label_y.max() >= V or label_y.min() < 0:
-            raise ValueError(f"label_y values must be in [0, {V}), got range [{label_y.min()}, {label_y.max()}]")
-
-        # Ensure contiguous and correct dtype
-        label_x_t = label_x.to(dtype=torch.int32, device=x.device).contiguous()
-        label_y_t = label_y.to(dtype=torch.int32, device=x.device).contiguous()
-        W = label_cost_matrix.to(dtype=torch.float32, device=x.device).contiguous()
+        label_x_t, label_y_t, W = (_prepared_labels if _prepared_labels is not None else
+                                   _prepare_labels(x, y, label_x, label_y, label_cost_matrix))
+        V = W.shape[0]
     else:
         # Provide dummy tensors (size 1) to satisfy Triton's pointer requirements
         V = 1

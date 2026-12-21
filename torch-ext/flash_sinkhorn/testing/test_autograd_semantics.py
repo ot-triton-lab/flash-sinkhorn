@@ -39,6 +39,7 @@ def _value_and_grads(loss, a, x, b, y):
 
 @pytest.mark.parametrize("backend", ["symmetric", "alternating"])
 @pytest.mark.parametrize("half_cost", [False, True])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_hvp_of_a_composed_loss(backend, half_cost):
     """One point to one point: L = cs (x - y)^2, so d^2 (L^2) / dx^2 = 12 cs^2 at x - y = 1. The missing chain-rule
     term gave 4 cs^2; 0.4.0 also had the half-cost prefactor defect and gives -3 in the half-cost case. The Schur
@@ -57,6 +58,7 @@ def test_hvp_of_a_composed_loss(backend, half_cost):
 
 
 @pytest.mark.parametrize("reach", [None, 0.3])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_gradient_before_convergence_matches_geomloss(reach):
     """At GeomLoss's default scaling 0.5 and blur 0.1 the solve is not converged; the debiased gradient must still be
     GeomLoss's. GeomLoss's relaxed gradients carry a factor (rho + eps/2) / (rho + eps), which is divided out.
@@ -78,6 +80,7 @@ def test_gradient_before_convergence_matches_geomloss(reach):
 
 
 @pytest.mark.parametrize("backend", ["symmetric", "alternating"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_a_solve_above_its_threshold_warns(backend):
     x, y, a, b = _problem()
     short = SamplesLoss("sinkhorn", backend=backend, use_epsilon_scaling=False, eps=0.01, n_iters=20,
@@ -92,6 +95,7 @@ def test_a_solve_above_its_threshold_warns(backend):
     assert not [w for w in caught if "not confirmed" in str(w.message)]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_an_hvp_whose_conjugate_gradients_stop_early_warns():
     x, y, a, b = _problem()
     loss = SamplesLoss("sinkhorn", hvp_max_cg_iter=1, **_kwargs("symmetric", "balanced"))
@@ -103,6 +107,7 @@ def test_an_hvp_whose_conjugate_gradients_stop_early_warns():
 
 @pytest.mark.parametrize("backend", ["symmetric", "alternating"])
 @pytest.mark.parametrize("name", ["balanced", "reach"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_clouds_far_from_the_origin(backend, name):
     """Translating both clouds by 100 leaves the problem unchanged; without centering, 0.4.0 moved the value by up
     to 720x and the gradient by up to 6.3 in relative norm, because alpha = |x|^2 lost the precision eps needs."""
@@ -115,6 +120,7 @@ def test_clouds_far_from_the_origin(backend, name):
     assert (gy1 - gy0).norm() <= 1e-3 * gy0.norm()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_a_user_eps_list_is_the_schedule():
     """0.4.0's symmetric backend ignored eps_list (and diameter) and ran the default schedule."""
     torch.manual_seed(0)
@@ -131,6 +137,7 @@ def test_a_user_eps_list_is_the_schedule():
     assert (f2 - f).abs().max() < 2e-4 and (g2 - g).abs().max() < 2e-4
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_centering_keeps_low_precision_inputs_exact():
     """Centering runs in fp32: in fp16 the shift would erase the 0.125 gap (0.0 and 0.125 both round to the same value
     near -980) and turn finite +-65504 into -inf."""
@@ -152,6 +159,7 @@ def test_centering_keeps_low_precision_inputs_exact():
 
 @pytest.mark.parametrize("half_cost", [False, True])
 @pytest.mark.parametrize("lambda_x", [2.0, 0.0])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_label_cost_weights_the_whole_feature_term(half_cost, lambda_x):
     """One point to one point with W = 0: the cost is cs * lambda_x * |x - y|^2 and the gradient 2 cs lambda_x (x - y).
     The shifts used to leave lambda_x out of |x|^2 + |y|^2: 1.5 instead of 2 at lambda_x = 2, 0.5 instead of 0."""
@@ -168,6 +176,7 @@ def test_label_cost_weights_the_whole_feature_term(half_cost, lambda_x):
     assert abs(grad.item() - 2 * expected) <= 1e-5 * max(1.0, 2 * expected)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_label_cost_solves_above_the_separate_kernel_threshold():
     # From 30,000 points the solver switches to separate kernels, which have no label cost; with an active label term
     # it must keep the fused kernel instead of raising. Identical labelled clouds have a zero debiased cost.

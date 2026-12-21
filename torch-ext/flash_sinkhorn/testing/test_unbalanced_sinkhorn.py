@@ -23,6 +23,8 @@ def _sqdist_cost(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 @pytest.fixture
 def sample_data():
     """Generate sample point clouds for testing."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
     torch.manual_seed(42)
     n, m, d = 512, 512, 32
     x = torch.randn(n, d, device="cuda", dtype=torch.float32)

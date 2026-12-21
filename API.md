@@ -79,7 +79,7 @@ factor.
 |-----------|------|---------|-------------|
 | `backend` | `str` | `"symmetric"` | Backend: `"symmetric"` (GeomLoss-style), `"alternating"` (OTT-JAX-style) or `"multiscale"` (large 3-D point clouds, see below). |
 | `tol` | `float` or `None` | `None` | Target marginal residual `max(‖P1−a‖₁, ‖Pᵀ1−b‖₁)` for `backend="multiscale"` (default `5e-3`); rejected by the other backends. |
-| `autotune` | `bool` | `True` | Enable Triton autotuning for dense forward and first-derivative kernels. The `SamplesLoss` HVP path currently uses its own default tuning. |
+| `autotune` | `bool` | `True` | Enable Triton autotuning for dense forward, gradient and HVP kernels, including Mat5. |
 
 **Backend comparison:**
 
@@ -105,8 +105,21 @@ Debiasing and relaxed marginals are supported.
 | `eps` | `float` or `None` | `None` | Fixed epsilon (only if `use_epsilon_scaling=False`). |
 | `n_iters` | `int` or `None` | `None` | Length of the fixed-`eps` schedule (`use_epsilon_scaling=False`). An automatic or explicit schedule is truncated to it, never extended. The symmetric backend adds an initialization and, if enabled, the final extrapolation; early stopping can end the run sooner. |
 | `diameter` | `float` or `None` | `None` | Point cloud diameter. Auto-computed if `None`. |
-| `eps_list` | `list[float]` or `None` | `None` | Custom epsilon schedule, replacing the automatic one (`n_iters` truncates it). The alternating backend runs at most as many iterations as the truncated list has entries, all at its last epsilon. |
+| `eps_list` | `list[float]` or `None` | `None` | Custom epsilon schedule, replacing the automatic one (`n_iters` truncates it). The alternating backend requires a fixed `eps` and rejects `eps_list`. |
 | `last_extrapolation` | `bool` | `True` | Final full-step extrapolation (GeomLoss convention); symmetric backend only. |
+
+Weights must be finite and nonnegative with positive mass in each batch. With
+`normalize=False`, each side must already sum to one. Zero weights contribute
+exactly zero to log-sum-exp reductions. A zero automatic diameter gives a
+single target epsilon, so label costs still enter the solve. Epsilon values
+must be positive and finite. Iteration counts and check intervals must be
+positive integers.
+
+The symmetric backend accepts integer label vectors of shape `(N,)` shared by
+all batches or `(B,N)` per batch, with the analogous shapes for targets.
+Omitting either side disables labels for all three terms of a debiased cost.
+The label matrix is a fixed, nonpersistent module buffer. Supply it again
+when rebuilding a module from a state dictionary.
 
 #### Early Stopping (like OTT-JAX)
 
@@ -164,11 +177,11 @@ this.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `allow_tf32` | `bool` | `True` | Allow TF32 for the dot products in the cost. By default this also enables coordinate rounding through `truncate_tf32`. Set `False` for FP32 dot products and, with `truncate_tf32=None`, unrounded centred coordinates. Multiscale rejects `False`. The error of either setting depends on the geometry, `eps`, conditioning and iteration count. |
-| `truncate_tf32` | `bool` or `None` | `None` | `None` follows `allow_tf32`. The dense backends round centred FP32/FP64 input coordinates to nearest-even TF32 values before padding; fp16/bf16 inputs receive no additional rounding. Gradients and supported HVPs use an identity derivative through rounding. `False` retains unrounded centred coordinates; `True` rounds even with `allow_tf32=False`. Multiscale always rounds, accepts `None`/`True`, and rejects `False`. |
+| `truncate_tf32` | `bool` or `None` | `None` | `None` follows `allow_tf32`. Both dense solvers centre in FP64 when either cloud is FP64 and in FP32 otherwise. They round the resulting FP32 coordinates to nearest-even TF32 before padding when enabled. Gradients and supported HVPs use an identity derivative through rounding. `False` retains unrounded centred coordinates; `True` rounds even with `allow_tf32=False`. Multiscale always rounds, accepts `None`/`True`, and rejects `False`. |
 | `use_exp2` | `bool` | `True` | Compute the log-sum-exp with exp2/log2, as FlashAttention does. |
 
-The symmetric and alternating backends translate both clouds by their joint mass-weighted centroid, in FP32,
-before solving; the multiscale backend preprocesses on its own and the low-level solvers do not. The cost is
+The symmetric and alternating backends subtract the joint mass-weighted centroid before the FP32 solve.
+The multiscale backend preprocesses on its own. Low-level solvers expect preprocessed coordinates. The cost is
 translation invariant, so nothing changes in exact arithmetic, and a common offset no longer enters the FP32 rounding
 of `|x|^2`, which the solvers subtract explicitly. That rounding is relative to `|x|^2`, so clouds spread far from
 their centroid can still lose accuracy at small `eps`. With coordinate rounding enabled, the FP32 norms and TF32
@@ -194,21 +207,44 @@ values. This changes the solved coordinates; FP32 arithmetic error remains.
 
 #### HVP / Double Backward (Advanced)
 
+**FlashSinkhorn 2 (FS2, `backend="multiscale"`) does not support Hessian-vector products (HVPs).**
+The `hvp_*` options below apply only to `backend="symmetric"` and `backend="alternating"`.
+They cannot enable double backward on FS2.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `hvp_tau2` | `float` | `1e-5` | Tikhonov regularization for HVP stability. |
 | `hvp_max_cg_iter` | `int` | `300` | Max CG iterations for HVP solve. |
 | `hvp_cg_rtol` | `float` | `1e-6` | Relative tolerance for CG. |
-| `hvp_cg_atol` | `float` | `1e-6` | Absolute tolerance for CG. |
-| `hvp_preconditioner` | `str` | `"none"` | Preconditioner: `"none"`, `"jacobi"`, `"neumann"`. |
+| `hvp_cg_atol` | `float` | `1e-6` | Absolute tolerance on the normalized Schur system after projection, when applicable. |
+| `hvp_preconditioner` | `str` | `"auto"` | Automatic FP64 retry for difficult balanced solves. Choose `"none"`, `"jacobi"` or `"neumann"` for FP32 only. |
+
+With `"auto"`, the FP64 retry is available for balanced streaming HVPs with positive
+`hvp_tau2`, more than 32 iterations in the budget and at most 64 tiles per sweep
+(`ceil(n / 256) * ceil(m / 4096) <= 64`). Larger problems and other ineligible calls
+keep the full iteration budget for unpreconditioned FP32.
+
+Eligible solves use the Schur diagonal as a preconditioner. They start in FP32 for up to
+64 steps or half the iteration budget, whichever is smaller. If the recomputed residual
+misses the target, the remaining budget goes to an FP64 retry. This pass evaluates the
+plan products, right-hand side and HVP contraction in FP64 using the same coordinates and
+potentials. Even with `allow_tf32=True`, the retry uses FP64 dot products, so the resulting
+plan can differ from the FP32 phase.
+
+The retry checks the FP32 iterate against the FP64 system. It can reuse the iterate if
+it improves on the original starting residual and the change in projected residual
+between precisions is smaller than the FP32 residual itself. Otherwise it restarts
+from the original guess. The tolerance still uses the original guess evaluated in the
+final precision. The output stays FP32. A retry can be substantially slower. To disable
+it, set `hvp_preconditioner="none"` or `hvp_use_preconditioner=False`.
 
 Hessian-vector products (a double backward) are supported with respect to `x` for the raw OT cost, with `y` and the
 weights fixed, `debias=False` and no active label cost; the loss may enter a nonlinear function (`loss ** 2`, ...).
 A `y` that requires a gradient, `debias=True` or an active label cost raises `NotImplementedError`; second
 derivatives involving the weights, and third derivatives, are not supported and not all of them are caught. The
 product assumes converged potentials. For balanced problems `hvp_tau2` regularizes the linear solve and biases the
-product; relaxed marginals ignore it. If the conjugate gradients do not meet their tolerance on the true residual
-within `hvp_max_cg_iter`, a `RuntimeWarning` says so. Meeting it does not certify the product: ill-conditioned
+product. Relaxed marginals ignore it. A `RuntimeWarning` reports a missed tolerance on the
+recomputed residual of the system being solved, after projection for balanced problems. Meeting it does not certify the product: ill-conditioned
 balanced problems (weakly coupled clusters, wide clouds at small `eps`) can have large errors, and lowering
 `hvp_tau2` can make them worse.
 
@@ -304,6 +340,42 @@ At convergence this is the gradient of the OT cost. Before convergence, with the
 extrapolation, it is the gradient through the stopped final update, as in GeomLoss (without its relaxed-marginal
 factor), not the total derivative of the finite run.
 
+### Potential and derivative conventions
+
+| Interface | Input potentials |
+|---|---|
+| `SamplesLoss(potentials=True)` | Returns detached standard potentials `f, g` |
+| `implicit_grad_x_from_potentials` and FlashStyle apply | Shifted standard potentials `f - c*||x||²`, `g - c*||y||²` and separate log weights |
+| `hvp_x_sqeuclid_from_potentials` | OTT potentials `f + eps*log(a)`, `g + eps*log(b)` |
+
+Use the same preprocessed coordinates, epsilon and cost coefficient `c` throughout.
+For a balanced potential loss, remove zero-mass points first and ensure
+`sum(grad_f) == sum(grad_g)` so the derivative is invariant to a gauge shift.
+The inverse coordinate HVP requires a positive definite coordinate Hessian.
+The returned information flags nonpositive curvature and failed inner solves.
+
+The low-level HVP accepts one `cg_backend` from `streaming` (default), `dense`,
+`batched` and `compiled`. Dense materializes the plan and uses PyTorch's
+matrix precision settings. Disable global CUDA matmul TF32 for strict FP32.
+The legacy selectors remain mutually exclusive. The old fused selector
+runs two ordered kernels to avoid a grid-wide spin barrier. Choose streaming
+or dense for Jacobi or Neumann PCG and residual restarts. The Schur solve
+uses the mean-zero subspace on active targets for balanced problems.
+
+- `cg_residual` and `cg_relative_residual` report the full equation's residual norm
+  and its ratio to the original right-hand-side norm.
+- `cg_initial_residual` is the starting residual norm after projecting the original
+  guess and residual onto the solved subspace. Compare it with `cg_projected_residual`,
+  the recomputed norm on the same subspace. Both can be zero even if `cg_residual` is positive.
+  `cg_discarded_residual` is the norm of the removed component. For relaxed systems
+  there is no projection and the discarded norm is zero.
+- `cg_tolerance` is the larger of `cg_atol` times the projected right-hand-side norm
+  and `cg_rtol` times the projected starting residual norm. The convergence check
+  uses `cg_projected_residual`. A balanced problem with a single active target has
+  a zero-dimensional solve, even if the raw equation contains rounding error.
+- `cg_iters` counts all iterations within the original budget. `cg_fp64_iters`
+  counts those spent on the optional retry. Residuals describe the final solve.
+
 ### Hessian-Vector Product (HVP)
 
 ```python
@@ -311,7 +383,7 @@ x = torch.randn(4096, 64, device="cuda", requires_grad=True)
 y = torch.randn(4096, 64, device="cuda")
 v = torch.randn_like(x)
 
-loss = SamplesLoss("sinkhorn", blur=0.1)
+loss = SamplesLoss("sinkhorn", backend="symmetric", blur=0.1, debias=False)
 cost = loss(x, y)
 
 # Double backward for HVP
@@ -336,8 +408,9 @@ costs = loss(x_batch, y_batch)  # Returns (B,) tensor
 loss = SamplesLoss(
     "sinkhorn",
     blur=0.1,
-    allow_tf32=False,  # Disable TF32 for strict FP32
-    use_exp2=True,     # Compute LSE with exp2/log2
+    allow_tf32=False,           # Disable TF32 dot products
+    hvp_preconditioner="none",  # Keep double backward in FP32
+    use_exp2=True,              # Compute LSE with exp2/log2
 )
 ```
 
@@ -395,10 +468,23 @@ cell centroids, lifts the potentials to the points and finishes with block-spars
 symmetric updates (dense ones when the blur spans most of the cloud). The mask is
 rebuilt at every update; in exact arithmetic, omitting a tile removes at most `δ a_i`
 from each of its rows and `δ b_j` from each of its columns, with `δ = tol / (4 max(N_B, M_B))`,
-so no row or column loses more than `tol / 4` of its mass. The solve returns once a sampled
-check (1024 rows and columns, 8192 when inconclusive, mean plus three standard errors; an
-empirical stopping rule, not a bound) finds `max(‖P1−a‖₁, ‖Pᵀ1−b‖₁) ≤ tol`; otherwise it
-warns and returns its best candidate with `accepted=False`.
+so no row or column loses more than `tol / 4` of its mass. The solver screens candidates with 1,024 independent draws per side,
+expanding to 8,192 when the decision is ambiguous. After a screening pass it
+checks both marginal L1 norms in FP64 over the full support for up to 2²² pairs.
+For larger problems it draws a fresh stratified sample per side from an equal
+mixture of mass and uniform probabilities and uses importance weights. This
+second check is empirical and can miss local errors. The exact tile bound above
+applies only to the current mask and potentials.
+
+Each entry in `info.checks` includes the screening scores, candidate index and
+a `confirmation` record when the screen passes. A failed solve returns the
+lowest finite first-stage score among all candidates, including the first lift.
+Use `loss.last_multiscale_result.xy`, `.xx`, `.yy` and `.all_accepted` for the
+most recent call. Unused self terms are `None`. `last_multiscale_info` always
+refers to the same `MultiscaleInfo` object as `last_multiscale_result.xy`.
+Its `.stop`, `.checks` and `.accepted` describe only the cross solve. With
+`debias=True`, use `loss.last_multiscale_result.all_accepted` to check all three
+solves. It can be false even when the cross solve succeeded.
 
 - It solves the **centered, TF32-rounded** clouds at `eps = blur**2`, with its own
   annealing schedule. `allow_tf32=False`, `truncate_tf32=False`, `use_epsilon_scaling=False`, `eps`, `eps_list`,
@@ -407,9 +493,11 @@ warns and returns its best candidate with `accepted=False`.
   launch options and the `hvp_*` options do not apply.
 - Balanced OT only; `debias` and `half_cost` are supported, and each of the three debiased
   problems is checked against `tol` separately (the warning names any that is not confirmed).
-- Forward only: `potentials=True` returns potentials without autograd (those of OT(a, b),
-  not debiased, as with the symmetric backend), and the cost path raises for inputs
-  that require gradients.
+- **FS2 is forward-only.** It does not support gradients or Hessian-vector products (HVPs).
+  When a coordinate or weight tensor requires gradients, the cost call raises
+  `NotImplementedError` before solving. This includes `torch.autograd.functional.hvp`.
+  With `potentials=True`, the call returns detached potentials for OT(a, b), even with
+  `debias=True`.
 - The coarse cells are kept at most 9 blurs wide where the cell-count limits allow it, even
   beyond the L2 budget but never beyond twice it: wider cells can lift potentials that leave rows
   so short of mass that the fine masks prune them whole, and the dense coarse updates cost the
@@ -424,14 +512,16 @@ warns and returns its best candidate with `accepted=False`.
   screening and checks are not charged). It stops as too large when a mask or an update would exceed the int32
   indices or the device memory; candidates that do not fit one CSR, or whose refinement runs out of memory, are
   screened and refined in smaller chunks of block rows first. Before stopping as stalled, at the ceiling or on the
-  budget, the best candidate is checked once more on the same samples with the same rule, in fp64, and accepted if
-  it passes there (`info.detail` then says so, and `info.checks` ends with an entry of kind `"fp64"`); on an A100
-  at 2^26 points its first stage took about 15 s and the second, when drawn, costs about eight times more; it is
-  not part of `info.fine_work`. Otherwise the solve warns and returns its best candidate with `accepted=False`
+  budget, the solver rechecks the best candidate in FP64 and requires the same independent confirmation.
+  If that fails, the solver warns and returns the best candidate with `accepted=False`
   (`info.stop` is `"stalled"`, `"unstable"`, `"ceiling"`, `"budget"` or `"too large"`, and `info.detail` says
   why).
-- In sparse updates, empty block rows of zero mass keep their incoming potentials and are never repaired; at the
-  end every point of zero weight gets its c-transform against the returned potentials of the other side.
+- Scalar calls skip final c-transforms for zero-weight points. Potential calls
+  restore them. `zero_weight_pairs` and `zero_weight_seconds` record this work
+  separately. `coarse_seconds`, `check_seconds`, `transpose_entries` and
+  `repair_pairs` distinguish other costs from `fine_work`. Pass
+  `profile_stages=True` to `solve_multiscale` for CUDA event timings in
+  `transpose_seconds` and `repair_seconds`.
 - Limits, measured on A100-SXM4-80GB at tol 1e-2 (looser than the default 5e-3): tests of uniform, clustered (32
   Gaussian clusters), surface and heterogeneous clouds, lognormal weights, LiDAR and N-body data, 2^22 to 2^27
   points, at blurs of 0.35 to 100 median nearest-neighbour spacings.
@@ -551,6 +641,12 @@ f, g = sinkhorn_flashstyle_alternating(
     n_iters=100,
 )
 ```
+
+Both low-level solvers support `return_diagnostics=True`. This appends a dictionary
+to the usual outputs with `updates`, `last_extrapolation`, `eps`, `row_l1`,
+`col_l1`, `row_linf` and `col_linf`. The check evaluates the returned potentials
+after any extrapolation, in tiled FP64 with O(nm) work. The errors compare to
+the supplied weights, which need not be the optimal marginals in relaxed OT.
 
 #### Shifted Potential Transport Plan Application
 
@@ -681,16 +777,17 @@ grad_x, grad_psi = torch.autograd.grad(loss, [x, psi])
 - Differentiable w.r.t. `x` and `psi` only; `y` must not require grad (raises `NotImplementedError`).
 - Weights `a`, `b` must not require grad.
 - Tie-breaking: smallest-`j` wins across tiles.
-- Precision: with `allow_tf32=True` (the default) the coordinates are rounded to TF32 before
-  both the dot products and the squared norms are computed, so the two describe the same points.
-  FP32 arithmetic error remains and can change the cell of a point whose two best sites are nearly
-  tied. Pass `allow_tf32=False` to keep the coordinates as given. The x gradient uses the original
+- With `allow_tf32=False`, the streaming kernel subtracts each coordinate pair before
+  squaring in FP32. It preserves FP64 inputs through the subtraction. Use this mode for large offsets or distant outliers. It may be slower
+  for many features.
+- With `allow_tf32=True` (the default), the solver centres the clouds together before
+  rounding to TF32. It clamps the average of the centroids to the overlap or gap
+  between the two ranges along each coordinate. Distant
+  outliers and near ties can change assignments. The x gradient uses the original
   coordinates at the selected cells.
-- Raw kernel: `from flash_sinkhorn.kernels import c_transform_kernel` computes the inner
-  `min_j[-2*cost_scale*⟨x_i, y_j⟩ + bias_j]` over a precomputed `bias = cost_scale*||y||² - psi`;
-  `c_transform_fwd` wraps it, rounds the coordinates to TF32 when TF32 is on, and adds back
-  `cost_scale*||x_i||²`. Called directly, the kernel uses the bias as given and does not round the
-  coordinates first; TF32 still applies to its dot products.
+- The low-level `flash_sinkhorn.kernels.c_transform_kernel` computes
+  `min_j[-2*cost_scale*⟨x_i, y_j⟩ + bias_j]` with a caller-supplied bias.
+  Its caller supplies the coordinates and adds the source norm term.
 
 ---
 

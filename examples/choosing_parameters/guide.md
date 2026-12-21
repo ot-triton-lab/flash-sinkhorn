@@ -88,13 +88,14 @@ when interpreting the TF32 curves. The [convergence example](plot_convergence.py
 `threshold` in the dense backends checks changes in potentials at the target epsilon. It does not certify
 a marginal-residual bound. A warning that a check was not confirmed means the requested test did not pass;
 it should influence how you use the result. The multiscale backend has a different, sampled marginal check
-controlled by `tol`, and returns its status in `last_multiscale_info`.
+controlled by `tol`. `last_multiscale_info` reports the cross solve. For a debiased scalar,
+check `last_multiscale_result.all_accepted` to include both self solves.
 
 ### Precision and the coordinates being solved
 
 By default, dense `SamplesLoss` centres FP32/FP64 input coordinates and rounds them to TF32 before evaluating
 norms and TF32 dot products. `truncate_tf32=None` follows `allow_tf32`. The rounding has an identity autograd
-derivative; FP32 arithmetic error still remains. fp16/bf16 inputs receive no additional rounding.
+derivative. FP16 and BF16 inputs also undergo rounding after centring promotes them to FP32.
 
 For an FP32 comparison on unrounded centred coordinates, use `allow_tf32=False`. For a controlled comparison,
 hold the inputs, weights, cost convention, epsilon schedule and objective fixed. `truncate_tf32=False` with
@@ -131,9 +132,10 @@ potential conversions used for GeomLoss and OTT-JAX comparisons.
 6. **Then measure speed.** Separate the first call from repeated calls, synchronize CUDA for timing, and report
    the actual device and memory use.
 
-For second derivatives, the supported `SamplesLoss` HVP is x-only with `debias=False`, no y gradient, and no
-label cost. It uses an iterative linear solve whose convergence warnings matter. `SamplesLoss(autotune=False)`
-controls forward and first-derivative kernels; its HVP path currently has its own default tuning behavior.
+FlashSinkhorn 2 (FS2, `backend="multiscale"`) does not support Hessian-vector products (HVPs).
+Use `symmetric` or `alternating` for second derivatives with respect to x. Set `debias=False`, keep y
+and the weights fixed, and omit label costs. Check the iterative solver’s convergence warnings.
+`SamplesLoss(autotune=False)` also controls the dense HVP kernels.
 The [curvature tutorial](../advanced/plot_hvp_newton.py) demonstrates a small parameter model with these limits
 made explicit.
 

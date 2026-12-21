@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch
 import pytest
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
 
 def test_semi_unbalanced_forward_relaxed_source():
     """Test forward pass with relaxed source, strict target (reach_x=1.0, reach_y=None)."""

@@ -158,16 +158,13 @@ def test_opt_out_matches_unrounded_solver_bitwise(backend, batched):
 @pytest.mark.parametrize("backend", ["symmetric", "alternating"])
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_low_precision_inputs_are_not_rounded_again(backend, batched, dtype):
-    """Centring promotes to FP32; deciding by that promoted dtype changes these inputs."""
+def test_low_precision_inputs_round_after_centering(backend, batched, dtype):
     x, y = _clouds(batched, dtype)
+    xr, yr = _rounded_cloud(x, y)
     options = _options(backend, debias=True)
-    expected = _value_and_grads(x, y, **options, truncate_tf32=False)
-    actual = _value_and_grads(x, y, **options, truncate_tf32=True)
-    default = _value_and_grads(x, y, **options)
-    for result in (actual, default):
-        for got, want in zip(result, expected):
-            torch.testing.assert_close(got, want, rtol=0, atol=0)
+    actual = SamplesLoss(**options)(x, y)
+    reference = SamplesLoss(**options, allow_tf32=False)(xr, yr)
+    _relative_close(actual, reference, 1e-6)
 
 
 @cuda
@@ -177,8 +174,7 @@ def test_mixed_dtypes_round_each_side_independently(backend, swap):
     x, y = _clouds()
     x, y = (x.half(), y.double()) if swap else (x.double(), y.bfloat16())
     cx, cy, _, _ = _centered_cloud(x, y)
-    xr = _rounded(cx) if x.dtype == torch.float64 else cx
-    yr = _rounded(cy) if y.dtype == torch.float64 else cy
+    xr, yr = _rounded(cx), _rounded(cy)
     options = _options(backend, debias=True, allow_tf32=False)
     actual = SamplesLoss(**options, truncate_tf32=True)(x, y)
     reference = SamplesLoss(**options)(xr, yr)

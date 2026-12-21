@@ -72,11 +72,35 @@ class MultiscaleInfo:
     returned: str
     returned_step: int
     checks: List[dict] = field(default_factory=list)
+    zero_weight_pairs: int = 0
+    zero_weight_seconds: float = 0.
+    coarse_seconds: float = 0.
+    check_seconds: float = 0.
+    repair_pairs: int = 0
+    transpose_entries: int = 0
+    transpose_seconds: Optional[float] = None
+    repair_seconds: Optional[float] = None
     tiles: List[Tuple[int, int, int]] = field(default_factory=list)  # (update, candidate, admitted); sparse updates only
     detail: str = ""  # why the fine stage stopped, when it stopped without acceptance
     fine_work: int = 0  # point pairs charged, each before its launch: refinement attempts, half-steps, repairs,
                         # dense updates (autotuning is not charged)
     envelope: Optional[Envelope] = None  # the problem against the warning thresholds (API.md, Limits)
+
+
+@dataclass(frozen=True)
+class MultiscaleResult:
+    """Per-problem diagnostics for the most recent SamplesLoss call."""
+    xy: MultiscaleInfo
+    xx: Optional[MultiscaleInfo] = None
+    yy: Optional[MultiscaleInfo] = None
+
+    @property
+    def all_accepted(self):
+        return all(info.accepted for info in (self.xy, self.xx, self.yy) if info is not None)
+
+    @property
+    def accepted(self):
+        return self.all_accepted
 
 
 def _sync(device: torch.device) -> None:
@@ -228,9 +252,11 @@ def check_limits(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.Ten
 
 @torch.no_grad()
 def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.Tensor,
-                     eps: float, tol: float) -> Tuple[torch.Tensor, torch.Tensor, MultiscaleInfo]:
+                     eps: float, tol: float, *, restore_zero_weights: bool = True, profile_stages: bool = False
+                     ) -> Tuple[torch.Tensor, torch.Tensor, MultiscaleInfo]:
     """Potentials ``(f, g)`` in input order for ``C = ||x - y||^2`` and probability weights ``a, b``."""
     x, y, a, b = _prepared(x, y, a, b, eps, tol)
+    coarse_start = time.perf_counter()
     device = x.device
     n, m = len(x), len(y)
 
@@ -249,28 +275,40 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
                          "omission budget underflows")
 
     check = C.SampledCheck(x, y, a, b, eps, tol)
+    coarse_seconds = None
     records: List[dict] = []
     tiles: List[Tuple[int, int, int]] = []
-    best: Optional[tuple] = None  # (rank, pair, kind, step)
+    best: Optional[tuple] = None  # (rank, pair, kind, step, candidate)
     counts = dict(continuation=0, fine=0, previews=0)
-    meter = WorkMeter(WORK_PER_POINT * (n + m) / 2)  # refinements, updates and repairs, retries and previews included
+    meter = WorkMeter(WORK_PER_POINT * (n + m) / 2, profile_stages=profile_stages)
 
     def evaluate(kind: str, step: int, pair_fn: Callable):
         nonlocal best
+        candidate = len(records)
 
         def run():
             pair = pair_fn()
-            return pair, check.evaluate(*pair)
+            seconds, entry = _timed(device, lambda: check.evaluate(*pair))
+            return pair, dict(entry, candidate=candidate, check_seconds=seconds)
 
         seconds, (pair, entry) = _timed(device, run)
         entry = dict(entry, kind=kind, step=step, seconds=seconds)
         records.append(entry)
         if entry["rank"] is not None and (best is None or entry["rank"] < best[0]):
-            best = (entry["rank"], pair, kind, step)
+            best = (entry["rank"], pair, kind, step, candidate)
         return pair, entry
 
     def finish(pair, *, accepted: bool, kind: str, step: int, stop: str = "accepted", detail: str = ""):
-        pair = _transform_zero_weights(geo, a, b, pair, eps)  # a lift's too: it transformed them against the cells
+        elapsed = (time.perf_counter() - coarse_start - sum(r["check_seconds"] for r in records)
+                   if coarse_seconds is None else coarse_seconds)
+        returned_index = records[-1]["candidate"] if accepted else (best[4] if best else 1)
+        for record in records:
+            record["returned"] = record["candidate"] == returned_index
+        zero_pairs, zero_seconds = 0, 0.
+        if restore_zero_weights:
+            zero_pairs = int((a == 0).sum()) * m + int((b == 0).sum()) * n
+            if zero_pairs:
+                zero_seconds, pair = _timed(device, lambda: _transform_zero_weights(geo, a, b, pair, eps))
         if not accepted:                                     # the numbers that place the problem (API.md, Limits)
             detail = "; ".join([detail] + (env.reasons or [f"below the warning thresholds (coarse cells "
                                                             f"{env.cell_blurs:.3g} blurs wide, ulp(|x|^2)/eps "
@@ -281,7 +319,11 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
                               schedule_entries=len(prefix) + len(tail),
                               continuation_updates=counts["continuation"], fine_updates=counts["fine"],
                               terminal_previews=counts["previews"], returned=kind, returned_step=step,
-                              checks=records, tiles=tiles)
+                              checks=records, tiles=tiles, zero_weight_pairs=zero_pairs,
+                              zero_weight_seconds=zero_seconds, coarse_seconds=elapsed,
+                              check_seconds=sum(r["check_seconds"] for r in records),
+                              transpose_entries=meter.transpose_entries, repair_pairs=meter.repair_pairs,
+                              transpose_seconds=meter.seconds("transpose"), repair_seconds=meter.seconds("repair"))
         return pair[0], pair[1], info
 
     # Anneal up to the first entry at eps; a lift that passes returns immediately.
@@ -290,8 +332,7 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
     pair, entry = evaluate("lift", 0, lambda: lift(geo, state, eps))
     if entry["accepted"]:
         return finish(pair, accepted=True, kind="lift", step=0)
-    records.clear()  # the early check is discarded: it neither ranks nor schedules
-    best = None
+    del pair
 
     # The remaining entries at eps, then lift and check again.
     state = coarse_updates(state, tail)
@@ -309,6 +350,7 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
             return finish(fine_pair, accepted=True, kind="lift", step=0)
     last = entry
 
+    coarse_seconds = time.perf_counter() - coarse_start - sum(r["check_seconds"] for r in records)
     # Block-sparse fine updates from the last lift.
     fs: FineState = warm_state(geo, *fine_pair)
 
@@ -385,14 +427,14 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
     if found is not None:
         return finish(found[0], accepted=True, kind=found[1], step=found[2])
     # The fp32 check reads high where ulp(|x|^2) approaches tol * eps: before stopping unconfirmed, the best candidate
-    # is checked once more on the same samples in fp64, and accepted if it passes there.
+    # is checked once more on the scheduling sample in fp64, followed by independent confirmation.
     if stop in ("stalled", "ceiling", "budget") and best is not None:
         try:
             seconds, entry = _timed(device, lambda: check.evaluate_fp64(*best[1]))
         except torch.cuda.OutOfMemoryError:
             detail += "; the fp64 re-check did not fit in device memory"
         else:
-            records.append(dict(entry, kind="fp64", step=best[3], seconds=seconds))
+            records.append(dict(entry, kind="fp64", step=best[3], candidate=best[4], seconds=seconds, check_seconds=seconds))
             if entry["accepted"]:
                 return finish(best[1], accepted=True, kind=best[2], step=best[3],
                               detail=f"confirmed by the fp64 check after the fine stage stopped as {stop}")

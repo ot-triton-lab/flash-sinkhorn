@@ -9,6 +9,7 @@ transpose for the column half-step. Each omitted tile contributes at most
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Tuple
 
@@ -49,8 +50,32 @@ class WorkMeter:
     """Point pairs the fine stage launches, charged before each launch: a charge past ``limit`` raises WorkBudget
     and launches nothing. Work of retried and interrupted attempts stays charged."""
 
-    def __init__(self, limit: float = math.inf):
+    def __init__(self, limit: float = math.inf, *, profile_stages=False):
         self.limit, self.spent = limit, 0
+        self.repair_pairs = self.transpose_entries = 0
+        self.events = {"transpose": [], "repair": []} if profile_stages else None
+
+    @contextmanager
+    def measure(self, stage, device):
+        if self.events is None:
+            yield
+            return
+        stream = torch.cuda.current_stream(device)
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record(stream)
+        try:
+            yield
+        finally:
+            end.record(stream)
+            self.events[stage].append((start, end))
+
+    def seconds(self, stage):
+        if self.events is None:
+            return None
+        events = self.events[stage]
+        if events:
+            events[-1][1].synchronize()
+        return sum(begin.elapsed_time(end) for begin, end in events) / 1000
 
     def require(self, work: float, what: str) -> None:
         if self.spent + work > self.limit:
@@ -131,7 +156,9 @@ def fine_step(geo: dict, state: FineState, eps: float, delta_rel: float, *, alph
     else:
         candidates, crow, col = admitted_mask(geo, state, eps, delta_rel, meter)
         half = int(col.numel()) * B * B
-        result, err = _attempt(lambda: csr_transpose(crow, col, geo["N_B"], geo["M_B"]))
+        meter.transpose_entries += col.numel()
+        with meter.measure("transpose", x.device):
+            result, err = _attempt(lambda: csr_transpose(crow, col, geo["N_B"], geo["M_B"]))
         if err:
             raise MaskTooLarge(f"the transpose of a {int(col.numel()):,}-tile mask does not fit: {err}")
         crow_t, col_t = result
@@ -142,9 +169,10 @@ def fine_step(geo: dict, state: FineState, eps: float, delta_rel: float, *, alph
                                f"positive mass; repairing them densely ({repair:.3g} pair evaluations) would cost "
                                f"more than a sparse half-step ({half:.3g})")
         meter.charge(2 * half + repair, "the half-steps and repairs")
+        meter.repair_pairs += repair
         result, err = _attempt(lambda: sparse_symmetric_step(
             x, y, state.f_hat, state.g_hat, geo["log_a"], geo["log_b"], eps, crow, col, crow_t, col_t,
-            block=B, alpha=alpha))
+            block=B, alpha=alpha, meter=meter))
         if err:
             raise MaskTooLarge(f"the half-steps of a {int(col.numel()):,}-tile mask do not fit: {err}")
         f, g = result

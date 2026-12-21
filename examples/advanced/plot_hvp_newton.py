@@ -156,6 +156,8 @@ for name, (thetas, seconds) in runs.items():
 # %%
 # What the Hessian-vector product supports
 # ----------------------------------------
+# Only the symmetric and alternating backends support double backward.
+# FlashSinkhorn 2 (FS2, ``backend="multiscale"``) is forward-only and does not support HVPs.
 # Products are taken with respect to x (here through A and b) for the raw OT cost, with y and the weights fixed,
 # ``debias=False`` and no label cost. Each product solves a linear system by conjugate gradients
 # (``hvp_max_cg_iter``, ``hvp_cg_rtol``, ``hvp_tau2``); when they stop before their tolerance a warning says so, as

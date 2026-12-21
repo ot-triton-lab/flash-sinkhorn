@@ -38,8 +38,9 @@ use `pip install --upgrade flash-sinkhorn` to update it.
 
 Each example reports its runtime on your GPU. Most pass `autotune=False`; the
 batches example compares both settings, and the multiscale backend tunes its own kernels. A first call compiles the
-kernels or loads them from Triton's cache on disk; the basics example says when tuning pays off. The HVP path
-has its own default tuning behavior. For further OT applications, see the
+kernels or loads them from Triton's cache on disk; the basics example says when tuning pays off. The dense HVP kernels also
+respect `autotune=False`. FlashSinkhorn 2 (`backend="multiscale"`) is forward-only and does not support
+Hessian-vector products (HVPs). For further OT applications, see the
 [GeomLoss gallery](https://www.kernel-operations.io/geomloss/_auto_examples/index.html) and
 [OTT-JAX tutorials](https://ott-jax.readthedocs.io/tutorials/index.html).
 

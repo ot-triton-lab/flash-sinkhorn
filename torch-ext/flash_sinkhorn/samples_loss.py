@@ -17,7 +17,7 @@ import torch
 import warnings
 
 from ._autograd import _SinkhornConfig, _SinkhornCostFn
-from .kernels._common import epsilon_schedule, max_diameter
+from .kernels._common import epsilon_schedule, max_diameter, validate_iterations, validate_positive, validate_weights
 from .kernels.sinkhorn_flashstyle_sqeuclid import (
     sinkhorn_flashstyle_alternating,
     sinkhorn_flashstyle_symmetric,
@@ -44,7 +44,7 @@ class _ParsedInputs:
 
 
 def _center_coords(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.Tensor, *, batched: bool):
-    """Translate both clouds by their joint mass-weighted centroid, in fp32.
+    """Translate both clouds by their joint mass-weighted centroid before the fp32 solve.
 
     Squared-Euclidean OT is translation invariant, so the cost, the potentials and the gradients are unchanged in
     exact arithmetic. The symmetric and alternating solvers subtract alpha = cost_scale * |x|^2 from the potentials
@@ -53,23 +53,23 @@ def _center_coords(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.T
     holds exactly and overflow finite fp16 inputs, and the solvers compute in fp32 anyway. The centroid is detached,
     so it is a constant shift for autograd.
     """
+    dtype = torch.float64 if torch.float64 in (x.dtype, y.dtype) else torch.float32
+    x, y = x.to(dtype), y.to(dtype)
     with torch.no_grad():
-        dims = 1 if batched else 0
-        total = (a.float().sum(dim=-1) + b.float().sum(dim=-1)).clamp_min(torch.finfo(torch.float32).tiny)
-        mu = ((a.float().unsqueeze(-1) * x.float()).sum(dim=dims)
-              + (b.float().unsqueeze(-1) * y.float()).sum(dim=dims)) / total.unsqueeze(-1)
-        if batched:
-            mu = mu.unsqueeze(1)
-    return x.float() - mu, y.float() - mu
+        a, b = a.to(dtype), b.to(dtype)
+        total = a.sum(dim=-1) + b.sum(dim=-1)
+        mu = ((a.unsqueeze(-1) * x).sum(dim=-2)
+              + (b.unsqueeze(-1) * y).sum(dim=-2)) / total.unsqueeze(-1)
+    return (x - mu.unsqueeze(-2)).float(), (y - mu.unsqueeze(-2)).float()
 
 
 def _round_to_tf32(t: torch.Tensor) -> torch.Tensor:
     """Round to nearest-even TF32 values with an identity autograd derivative.
 
-    Run after centring: subtracting the centroid produces new FP32 values.
-    Rounding makes the FP32 norms and TF32 dot products use the same coordinates;
-    FP32 arithmetic error remains. The detached displacement preserves first
-    derivatives and double backward. fp16/bf16 tensors need no further rounding.
+    Centring creates new FP32 coordinates even for FP16 and BF16 inputs.
+    Round those centred values so FP32 norms and TF32 dot products use the
+    same coordinates. FP32 arithmetic error remains. The detached displacement
+    preserves first derivatives and double backward.
     """
     from .multiscale._preprocess import round_to_tf32
 
@@ -86,27 +86,9 @@ def _as_float_tensor(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
-def _normalize_weights(w: torch.Tensor, *, eps: float = 0.0) -> torch.Tensor:
-    """Normalize weights to sum to 1 along the last dimension.
-
-    Args:
-        w: Input weights tensor
-        eps: Small value to add to weights before normalization (for stability)
-
-    Returns:
-        Normalized weights (sum to 1 along last dimension)
-
-    Note:
-        Uses a small clamp (1e-40) on the sum to avoid division by zero
-        when all weights are zero. This is a defensive guard for edge cases.
-    """
-    w = w.float()
-    if eps > 0:
-        w = w + eps
-    z = w.sum(dim=-1, keepdim=True)
-    # Clamp to avoid division by zero when all weights are zero
-    z = z.clamp(min=1e-40)
-    return w / z
+def _prepare_weights(w, name, normalize):
+    total = validate_weights(w, name, probability=not normalize)
+    return w.float() / total if normalize else w
 
 
 def _process_args(*args, normalize: bool) -> _ParsedInputs:
@@ -124,6 +106,10 @@ def _process_args(*args, normalize: bool) -> _ParsedInputs:
 
     x = _as_float_tensor(x)
     y = _as_float_tensor(y)
+    if x.ndim != y.ndim or x.ndim not in (2, 3) or min(*x.shape, *y.shape) <= 0:
+        raise ValueError("Expected nonempty point clouds (N,D) or (B,N,D).")
+    if x.device != y.device or any(torch.is_tensor(w) and w.device != x.device for w in (a, b)):
+        raise ValueError("Coordinates and weights must share a device.")
 
     if x.ndim == 2:
         batched = False
@@ -158,9 +144,8 @@ def _process_args(*args, normalize: bool) -> _ParsedInputs:
             else:
                 raise ValueError("b must have shape (m,) or (m,1) matching y.")
 
-        if normalize:
-            a = _normalize_weights(a)
-            b = _normalize_weights(b)
+        a = _prepare_weights(a, "a", normalize)
+        b = _prepare_weights(b, "b", normalize)
 
         return _ParsedInputs(
             x=x,
@@ -213,9 +198,8 @@ def _process_args(*args, normalize: bool) -> _ParsedInputs:
                     "b must have shape (B,m) or (B,m,1) matching y."
                 )
 
-        if normalize:
-            a = _normalize_weights(a)
-            b = _normalize_weights(b)
+        a = _prepare_weights(a, "a", normalize)
+        b = _prepare_weights(b, "b", normalize)
 
         return _ParsedInputs(
             x=x,
@@ -304,8 +288,12 @@ class SamplesLoss(torch.nn.Module):
       updates, returning once a sampled check finds the marginal residual
       max(||P1 - a||_1, ||P^T 1 - b||_1) below `tol` (default 5e-3). It solves the
       centered, TF32-rounded clouds at eps = blur**2 with its own annealing schedule.
-      Supports: balanced OT, debiasing, half_cost, potentials. Forward only (no
-      gradients); no unbalanced OT, label cost or batched inputs.
+      FlashSinkhorn 2 (FS2) supports forward costs and detached potentials only.
+      It accepts balanced, unbatched inputs without labels, with optional
+      debiasing and half-cost scaling.
+      It does not support gradients or Hessian-vector products (HVPs). For
+      x-only HVPs of the raw, unlabelled OT cost, use the symmetric or
+      alternating backend with fixed y and weights.
 
     The implementation returns either:
     - a scalar OT cost (default), or
@@ -353,10 +341,10 @@ class SamplesLoss(torch.nn.Module):
       With ``normalize=False``, supply weights that already sum to one; arbitrary
       input mass totals are not supported for these outputs.
     - ``allow_tf32=True`` enables TF32 cost dot products. ``truncate_tf32=None``
-      follows ``allow_tf32``: the dense backends round centred FP32/FP64 input
+      follows ``allow_tf32``. The dense backends round all centred FP32
       coordinates to nearest-even TF32 values before padding, so the norms and
       dot products describe the same rounded cloud. FP32 arithmetic error remains.
-      fp16/bf16 inputs receive no additional rounding. Rounding uses an identity
+      This includes centered fp16 and bf16 inputs. Rounding uses an identity
       derivative for gradients and supported HVPs. Set ``truncate_tf32=False`` to
       retain unrounded centred coordinates, or ``True`` to round even with FP32
       dot products. Multiscale always rounds and rejects ``truncate_tf32=False``.
@@ -402,7 +390,7 @@ class SamplesLoss(torch.nn.Module):
         hvp_cg_rtol: float = 1e-6,
         hvp_cg_atol: float = 1e-6,
         hvp_cg_stabilise_every: int = 0,
-        hvp_preconditioner: str = "none",
+        hvp_preconditioner: str = "auto",
         hvp_precond_terms: int = 3,
         hvp_use_preconditioner: bool = True,
         # OTDD label-augmented cost parameters
@@ -446,7 +434,22 @@ class SamplesLoss(torch.nn.Module):
                 stacklevel=2,
             )
             backend = "symmetric"
+        validate_iterations(inner_iterations, "inner_iterations")
+        if n_iters is not None:
+            validate_iterations(n_iters, "n_iters")
+        for name, value in (("eps", eps), ("blur", blur), ("reach", reach), ("reach_x", reach_x),
+                            ("reach_y", reach_y), ("threshold", threshold), ("diameter", diameter)):
+            if value is not None:
+                validate_positive(value, name)
+        if eps_list is not None:
+            eps_list = tuple(eps_list)
+            if not eps_list:
+                raise ValueError("eps_list must be nonempty.")
+            for value in eps_list:
+                validate_positive(value, "eps_list entries")
         if backend == "alternating":
+            if eps_list is not None:
+                raise ValueError('backend="alternating" takes a fixed eps and cannot accept eps_list.')
             if use_epsilon_scaling:
                 raise ValueError(
                     'backend="alternating" requires use_epsilon_scaling=False. '
@@ -482,12 +485,6 @@ class SamplesLoss(torch.nn.Module):
                 raise ValueError("tol must be in (0, 1].")
         elif tol is not None:
             raise ValueError('tol applies only to backend="multiscale".')
-        if reach is not None and reach <= 0:
-            raise ValueError("reach must be positive (or None for balanced OT).")
-        if reach_x is not None and reach_x <= 0:
-            raise ValueError("reach_x must be positive (or None for balanced source).")
-        if reach_y is not None and reach_y <= 0:
-            raise ValueError("reach_y must be positive (or None for balanced target).")
 
         # Handle reach -> reach_x/reach_y conversion (legacy API compatibility)
         if reach is not None:
@@ -514,8 +511,8 @@ class SamplesLoss(torch.nn.Module):
         self.potentials = bool(potentials)
         self.backend = backend
         self.tol = tol
-        #: MultiscaleInfo of the last backend="multiscale" solve of OT(a, b), or None.
         self.last_multiscale_info = None
+        self.last_multiscale_result = None
         self.normalize = bool(normalize)
 
         self.use_epsilon_scaling = bool(use_epsilon_scaling)
@@ -547,7 +544,7 @@ class SamplesLoss(torch.nn.Module):
         self.hvp_precond_terms = int(hvp_precond_terms)
         self.hvp_use_preconditioner = bool(hvp_use_preconditioner)
 
-        self.label_cost_matrix = label_cost_matrix
+        self.register_buffer("label_cost_matrix", label_cost_matrix, persistent=False)
         self.lambda_x = float(lambda_x)
         self.lambda_y = float(lambda_y)
 
@@ -601,13 +598,16 @@ class SamplesLoss(torch.nn.Module):
             stop_mode=self.stop_mode,
         )
 
-    def _eps_list_for_inputs(self, x: torch.Tensor, y: torch.Tensor) -> Sequence[float]:
+    def _eps_list_for_inputs(self, x: torch.Tensor, y: torch.Tensor, a=None, b=None) -> Sequence[float]:
         if self.eps_list is not None:
             eps_list = list(self.eps_list)
         elif self.use_epsilon_scaling:
             diameter = self.diameter
             if diameter is None:
-                diameter = max_diameter(x, y)
+                # Inactive sites cannot change the cooling schedule. The origin
+                # lies inside the bounding box of the centered active points.
+                diameter = max_diameter(x if a is None else x.masked_fill((a == 0)[:, None], 0.),
+                                        y if b is None else y.masked_fill((b == 0)[:, None], 0.))
             eps_list = list(epsilon_schedule(diameter, self.blur, self.scaling, p=2.0))
         else:
             if self.eps is None or self.n_iters is None:
@@ -629,9 +629,10 @@ class SamplesLoss(torch.nn.Module):
         ``eps = blur**2``, until its sampled check finds the marginal residual below
         ``tol`` or it stops unconfirmed and warns; it uses its own annealing schedule,
         so ``scaling`` is not used. With ``debias=True`` each of the three problems is
-        checked against ``tol`` separately.
+        checked against ``tol`` separately. ``last_multiscale_info`` always describes
+        the cross solve. ``last_multiscale_result.all_accepted`` covers every solve.
         """
-        from .multiscale import solve_multiscale
+        from .multiscale import MultiscaleResult, solve_multiscale
         from .multiscale._preprocess import preprocess_coordinates
 
         if parsed.batched:
@@ -641,30 +642,42 @@ class SamplesLoss(torch.nn.Module):
         if parsed.x.shape[-1] != 3 or parsed.y.shape[-1] != 3:
             raise ValueError('backend="multiscale" supports three-dimensional point clouds.')
         if not self.potentials and any(t.requires_grad for t in (parsed.x, parsed.y, parsed.a, parsed.b)):
-            raise NotImplementedError('backend="multiscale" does not support gradients.')
+            raise NotImplementedError(
+                'FlashSinkhorn 2 (FS2, backend="multiscale") is forward-only. '
+                'It does not support gradients or Hessian-vector products (HVPs). '
+                'For x-only HVPs of the raw OT cost, use backend="symmetric" or '
+                'backend="alternating" with debias=False, fixed y and weights, and no label cost.'
+            )
         # The solver uses the full cost ||x - y||^2; a scaled cost s * ||x - y||^2 at eps is the
         # full-cost problem at eps / s, with potentials scaled by s.
         s = self.cost_scale
         eps = self.blur ** 2 / s
+        self.last_multiscale_info = self.last_multiscale_result = None
         not_accepted = []
 
         def solve(x, y, a, b, name):
-            f, g, info = solve_multiscale(x, y, a, b, eps, self.tol)
+            f, g, info = solve_multiscale(x, y, a, b, eps, self.tol, restore_zero_weights=self.potentials)
             if not info.accepted:
                 not_accepted.append((name, info))
+            if not self.potentials:
+                f, g = f.masked_fill(a == 0, 0.), g.masked_fill(b == 0, 0.)
             return s * f, s * g, info
 
         a, b = parsed.a.detach().float().contiguous(), parsed.b.detach().float().contiguous()
         x, y = preprocess_coordinates(parsed.x, parsed.y, a, b)
-        f, g, self.last_multiscale_info = solve(x, y, a, b, "OT(a, b)")
+        f, g, xy = solve(x, y, a, b, "OT(a, b)")
+        xx = yy = None
         if self.potentials:
             result = (f.view(parsed.a_view_shape), g.view(parsed.b_view_shape))
         else:
             result = (a * f).sum() + (b * g).sum()
             if self.debias:
-                fx, gx, _ = solve(x, x, a, a, "OT(a, a)")
-                fy, gy, _ = solve(y, y, b, b, "OT(b, b)")
+                fx, gx, xx = solve(x, x, a, a, "OT(a, a)")
+                fy, gy, yy = solve(y, y, b, b, "OT(b, b)")
                 result = result - 0.5 * ((a * fx).sum() + (a * gx).sum()) - 0.5 * ((b * fy).sum() + (b * gy).sum())
+        self.last_multiscale_result = MultiscaleResult(xy, xx, yy)
+        # Preserve the original cross-solve interface even for debiased costs.
+        self.last_multiscale_info = xy
         if not_accepted:
             stops = "; ".join(f"{name} stopped as {info.stop} and returned {info.returned}@{info.returned_step} "
                               f"({info.detail})" for name, info in not_accepted)
@@ -690,226 +703,76 @@ class SamplesLoss(torch.nn.Module):
 
         cx, cy = _center_coords(parsed.x, parsed.y, parsed.a, parsed.b, batched=parsed.batched)
         if self.truncate_tf32:
-            # Centring promotes every dtype to FP32; preserve the input's precision policy per side.
-            if parsed.x.dtype in (torch.float32, torch.float64):
-                cx = _round_to_tf32(cx)
-            if parsed.y.dtype in (torch.float32, torch.float64):
-                cy = _round_to_tf32(cy)
-        parsed = dataclasses.replace(parsed, x=cx, y=cy)
-        config = self._make_config()
+            # Centering produces new fp32 values even from fp16/bf16 inputs.
+            cx, cy = _round_to_tf32(cx), _round_to_tf32(cy)
 
-        # --- Adaptive padding ---
-        should_pad = self.pad_to_multiple is not None
-
-        x, y, a, b = parsed.x, parsed.y, parsed.a, parsed.b
-        lx_used, ly_used = label_x, label_y
-        n_orig = x.shape[-2] if parsed.batched else x.shape[0]
-        m_orig = y.shape[-2] if parsed.batched else y.shape[0]
-
-        # Pre-compute eps_list from UNPADDED geometry
-        if not parsed.batched:
-            _precomputed_eps_list = tuple(self._eps_list_for_inputs(parsed.x, parsed.y))
+        # Decide once for xy, xx and yy. An incomplete pair selects the
+        # feature-only cost for all three problems.
+        if label_x is None or label_y is None or self.label_cost_matrix is None or self.lambda_y == 0:
+            label_x = label_y = None
         else:
-            _precomputed_eps_list = None
+            for labels, points in ((label_x, cx), (label_y, cy)):
+                if labels.shape not in ((points.shape[-2],), points.shape[:-1]):
+                    raise ValueError("Labels must have shape (N,) or match the batch shape (B,N).")
+                if labels.dtype not in (torch.int32, torch.int64):
+                    raise TypeError("Labels must be int32 or int64.")
 
-        if should_pad:
-            if parsed.batched:
-                B, N, D = x.shape
-                M = y.shape[1]
-                pad_n = (self.pad_to_multiple - N % self.pad_to_multiple) % self.pad_to_multiple
-                pad_m = (self.pad_to_multiple - M % self.pad_to_multiple) % self.pad_to_multiple
-                if pad_n > 0:
-                    x = torch.cat([x, x.new_zeros(B, pad_n, D)], dim=1)
-                    a = torch.cat([a, a.new_zeros(B, pad_n)], dim=1)
-                    if lx_used is not None:
-                        lx_used = torch.cat([lx_used, lx_used.new_zeros(pad_n, dtype=lx_used.dtype)])
-                if pad_m > 0:
-                    y = torch.cat([y, y.new_zeros(B, pad_m, D)], dim=1)
-                    b = torch.cat([b, b.new_zeros(B, pad_m)], dim=1)
-                    if ly_used is not None:
-                        ly_used = torch.cat([ly_used, ly_used.new_zeros(pad_m, dtype=ly_used.dtype)])
-            else:
-                x, y, a, b, lx_used, ly_used, _, _ = _pad_inputs(
-                    x, y, a, b, self.pad_to_multiple,
-                    label_x=label_x, label_y=label_y,
+        def label_at(labels, index):
+            return labels if labels is None or labels.ndim == 1 else labels[index]
+
+        def one_pair(x, y, a, b, lx, ly):
+            schedule = tuple(self._eps_list_for_inputs(x, y, a, b))
+            n_orig = m_orig = None
+            if self.pad_to_multiple is not None:
+                x, y, a, b, lx, ly, n_orig, m_orig = _pad_inputs(
+                    x, y, a, b, self.pad_to_multiple, lx, ly,
                 )
-            config = dataclasses.replace(config, n_orig=n_orig, m_orig=m_orig)
-
-        def _raw_cost(xb, yb, ab, bb, lx, ly, eps_list,
-                      override_n_orig=None, override_m_orig=None):
-            """Compute raw OT cost via autograd-wrapped Sinkhorn solver, on the given epsilon schedule."""
-            cfg = config
-            if override_n_orig is not None or override_m_orig is not None:
-                cfg = dataclasses.replace(
-                    config,
-                    n_orig=override_n_orig if override_n_orig is not None else config.n_orig,
-                    m_orig=override_m_orig if override_m_orig is not None else config.m_orig,
-                )
-            return _SinkhornCostFn.apply(
-                xb, yb, ab, bb,
-                eps_list, cfg,
-                lx, ly, self.label_cost_matrix,
-            )
-
-        def _cost(xb, yb, ab, bb, xb_unpadded=None, yb_unpadded=None):
-            """Compute OT cost, with debiasing if enabled.
-
-            Debiased Sinkhorn divergence (when debias=True):
-              S_eps(a, b) = OT_eps(a, b) - 0.5 * OT_eps(a, a) - 0.5 * OT_eps(b, b)
-
-            For OTDD label-augmented cost, each OT problem uses correct labels:
-            - OT(x, y): label_x for source, label_y for target
-            - OT(x, x): label_x for BOTH source and target
-            - OT(y, y): label_y for BOTH source and target
-            """
-            # One schedule for all three problems, from the unpadded OT(a, b) geometry, as in GeomLoss.
-            if _precomputed_eps_list is not None:
-                eps_list = _precomputed_eps_list
-            elif xb_unpadded is not None:
-                eps_list = tuple(self._eps_list_for_inputs(xb_unpadded, yb_unpadded))
-            else:
-                eps_list = tuple(self._eps_list_for_inputs(xb, yb))
-            cost_xy = _raw_cost(xb, yb, ab, bb, lx_used, ly_used, eps_list)
-
-            if not self.debias:
-                return cost_xy
-
-            cost_xx = _raw_cost(
-                xb, xb, ab, ab, lx_used, lx_used, eps_list,
-                override_n_orig=n_orig if should_pad else None,
-                override_m_orig=n_orig if should_pad else None,
-            )
-            cost_yy = _raw_cost(
-                yb, yb, bb, bb, ly_used, ly_used, eps_list,
-                override_n_orig=m_orig if should_pad else None,
-                override_m_orig=m_orig if should_pad else None,
-            )
-            return cost_xy - 0.5 * cost_xx - 0.5 * cost_yy
-
-        # --- Batched path ---
-        if parsed.batched:
             if self.potentials:
-                f_list = []
-                g_list = []
-                for xb, yb, ab, bb, xb_orig, yb_orig in zip(x, y, a, b, parsed.x, parsed.y):
-                    eps_list_b = self._eps_list_for_inputs(xb_orig, yb_orig)
+                common = dict(
+                    cost_scale=self.cost_scale, rho_x=self.rho_x, rho_y=self.rho_y,
+                    allow_tf32=self.allow_tf32, use_exp2=self.use_exp2, autotune=self.autotune,
+                    threshold=self.threshold, check_every=self.inner_iterations, stop_mode=self.stop_mode,
+                    n_orig=n_orig, m_orig=m_orig,
+                )
+                with torch.no_grad():
                     if self.backend == "alternating":
-                        fb, gb = sinkhorn_flashstyle_alternating(
-                            xb, yb, ab, bb,
-                            eps=float(eps_list_b[-1]),
-                            n_iters=len(eps_list_b),
-                            cost_scale=self.cost_scale,
-                            reach_x=self.reach_x,
-                            reach_y=self.reach_y,
-                            autotune=self.autotune,
-                            allow_tf32=self.allow_tf32,
-                            use_exp2=self.use_exp2,
-                            threshold=self.threshold,
-                            check_every=self.inner_iterations,
-                            stop_mode=self.stop_mode,
-                            n_orig=n_orig if should_pad else None,
-                            m_orig=m_orig if should_pad else None,
+                        f, g = sinkhorn_flashstyle_alternating(
+                            x, y, a, b, eps=schedule[-1], n_iters=len(schedule), **common,
                         )
-                        if should_pad:
-                            fb, gb = _trim_potentials(fb, gb, n_orig, m_orig)
-                        f_list.append(fb)
-                        g_list.append(gb)
-                        continue
-                    fb, gb = sinkhorn_flashstyle_symmetric(
-                        xb, yb, ab, bb,
-                        blur=self.blur,
-                        scaling=self.scaling,
-                        use_epsilon_scaling=self.use_epsilon_scaling,
-                        eps=self.eps,
-                        n_iters=self.n_iters,
-                        eps_list=list(eps_list_b),
-                        allow_tf32=self.allow_tf32,
-                        use_exp2=self.use_exp2,
-                        autotune=self.autotune,
-                        cost_scale=self.cost_scale,
-                        rho_x=self.rho_x,
-                        rho_y=self.rho_y,
-                        last_extrapolation=self.last_extrapolation,
-                        label_x=lx_used,
-                        label_y=ly_used,
-                        label_cost_matrix=self.label_cost_matrix,
-                        lambda_x=self.lambda_x,
-                        lambda_y=self.lambda_y,
-                        threshold=self.threshold,
-                        check_every=self.inner_iterations,
-                        stop_mode=self.stop_mode,
-                        n_orig=n_orig if should_pad else None,
-                        m_orig=m_orig if should_pad else None,
-                    )
-                    if should_pad:
-                        fb, gb = _trim_potentials(fb, gb, n_orig, m_orig)
-                    f_list.append(fb)
-                    g_list.append(gb)
-                f_b = torch.stack(f_list, dim=0).view(parsed.a_view_shape)
-                g_b = torch.stack(g_list, dim=0).view(parsed.b_view_shape)
-                return f_b, g_b
+                    else:
+                        f, g = sinkhorn_flashstyle_symmetric(
+                            x, y, a, b, eps_list=list(schedule), last_extrapolation=self.last_extrapolation,
+                            label_x=lx, label_y=ly, label_cost_matrix=self.label_cost_matrix,
+                            lambda_x=self.lambda_x, lambda_y=self.lambda_y, **common,
+                        )
+                    return f[:n_orig].detach(), g[:m_orig].detach()
 
-            costs = [
-                _cost(xb, yb, ab, bb,
-                      xb_unpadded=xb_orig, yb_unpadded=yb_orig)
-                for xb, yb, ab, bb, xb_orig, yb_orig in zip(
-                    x, y, a, b, parsed.x, parsed.y,
-                )
-            ]
-            return torch.stack(costs, dim=0)
+            config = self._make_config()
 
-        # --- Potentials path ---
-        if self.potentials:
-            eps_list = _precomputed_eps_list
-            if self.backend == "alternating":
-                eps = float(eps_list[-1])
-                n_iters = len(eps_list)
-                f, g = sinkhorn_flashstyle_alternating(
-                    x, y, a, b,
-                    eps=eps,
-                    n_iters=n_iters,
-                    cost_scale=self.cost_scale,
-                    reach_x=self.reach_x,
-                    reach_y=self.reach_y,
-                    autotune=self.autotune,
-                    allow_tf32=self.allow_tf32,
-                    use_exp2=self.use_exp2,
-                    threshold=self.threshold,
-                    check_every=self.inner_iterations,
-                    stop_mode=self.stop_mode,
-                    n_orig=n_orig if should_pad else None,
-                    m_orig=m_orig if should_pad else None,
+            def cost(left, right):
+                xb, ab, labels_x, n = left
+                yb, bb, labels_y, m = right
+                cfg = dataclasses.replace(config, n_orig=n, m_orig=m)
+                return _SinkhornCostFn.apply(
+                    xb, yb, ab, bb, schedule, cfg, labels_x, labels_y,
+                    self.label_cost_matrix if labels_x is not None else None,
                 )
-            else:
-                f, g = sinkhorn_flashstyle_symmetric(
-                    x, y, a, b,
-                    blur=self.blur,
-                    scaling=self.scaling,
-                    use_epsilon_scaling=self.use_epsilon_scaling,
-                    eps=self.eps,
-                    n_iters=self.n_iters,
-                    eps_list=list(eps_list),
-                    allow_tf32=self.allow_tf32,
-                    use_exp2=self.use_exp2,
-                    autotune=self.autotune,
-                    cost_scale=self.cost_scale,
-                    rho_x=self.rho_x,
-                    rho_y=self.rho_y,
-                    last_extrapolation=self.last_extrapolation,
-                    label_x=lx_used,
-                    label_y=ly_used,
-                    label_cost_matrix=self.label_cost_matrix,
-                    lambda_x=self.lambda_x,
-                    lambda_y=self.lambda_y,
-                    threshold=self.threshold,
-                    check_every=self.inner_iterations,
-                    stop_mode=self.stop_mode,
-                    n_orig=n_orig if should_pad else None,
-                    m_orig=m_orig if should_pad else None,
-                )
-            if should_pad:
-                f, g = _trim_potentials(f, g, n_orig, m_orig)
-            return f.view(parsed.a_view_shape), g.view(parsed.b_view_shape)
 
-        # --- Standard cost path ---
-        return _cost(x, y, a, b)
+            left, right = (x, a, lx, n_orig), (y, b, ly, m_orig)
+            value = cost(left, right)
+            if self.debias:
+                value = value - 0.5 * cost(left, left) - 0.5 * cost(right, right)
+            return value
+
+        if parsed.batched:
+            results = [one_pair(x, y, a, b, label_at(label_x, i), label_at(label_y, i))
+                       for i, (x, y, a, b) in enumerate(zip(cx, cy, parsed.a, parsed.b))]
+            if not self.potentials:
+                return torch.stack(results)
+            f, g = (torch.stack(side) for side in zip(*results))
+        else:
+            result = one_pair(cx, cy, parsed.a, parsed.b, label_x, label_y)
+            if not self.potentials:
+                return result
+            f, g = result
+        return f.view(parsed.a_view_shape), g.view(parsed.b_view_shape)

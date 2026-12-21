@@ -17,6 +17,8 @@ where:
 
 The kernel computes min_j[-coord_scale * dot(x_i, y_j) + bias_j] via tiled streaming.
 The Python wrapper adds alpha_i back to get the final c-transform values.
+With TF32 disabled the high-level wrapper instead requests directly accumulated
+squared differences and passes -psi as the bias.
 
 Tie-breaking: across tiles, smallest-j wins (strict < comparison).
 Within a tile, tl.argmin selects the first minimum per Triton lane ordering.
@@ -129,6 +131,7 @@ def _c_transform_kernel_impl(
     D: tl.constexpr,
     ALLOW_TF32: tl.constexpr,
     DTYPE_ID: tl.constexpr,
+    DIRECT_DISTANCE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -140,7 +143,8 @@ def _c_transform_kernel_impl(
         min_val_i = min_j [-coord_scale * dot(x_i, y_j) + bias_j]
         min_idx_i = argmin_j [same]
 
-    The caller adds alpha_i = cost_scale * ||x_i||² to get the full c-transform.
+    With DIRECT_DISTANCE the bias is -psi and the result already includes both norms.
+    Otherwise the caller adds alpha_i = cost_scale * ||x_i||².
 
     Tie-breaking: strict < across tiles (smallest j wins).
     """
@@ -172,16 +176,24 @@ def _c_transform_kernel_impl(
                 eviction_policy="evict_first",
             ).to(tl.float32)
 
-        # Compute x @ y.T via tiled matmul
-        dot = _tiled_dot(
-            x_ptr, y_ptr, offs_m, offs_n,
-            stride_x0, stride_x1, stride_y0, stride_y1,
-            D, mask_m, mask_n,
-            BLOCK_M, BLOCK_N, BLOCK_K, ALLOW_TF32,
-        )
-
-        # vals_ij = -coord_scale * dot(x_i, y_j) + bias_j
-        vals = -coord_scale * dot + bias[None, :]
+        if DIRECT_DISTANCE:
+            # Subtract before squaring. A shared centre cannot preserve local
+            # distances in every cluster when the clouds span many scales.
+            dist = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+            for k in range(0, D):
+                xk = tl.load(x_ptr + offs_m * stride_x0 + k * stride_x1, mask_m, other=0.)
+                yk = tl.load(y_ptr + offs_n * stride_y0 + k * stride_y1, mask_n, other=0.)
+                delta = (xk[:, None] - yk[None, :]).to(tl.float32)
+                dist = tl.fma(delta, delta, dist)
+            vals = (0.5 * coord_scale) * dist + bias[None, :]
+        else:
+            dot = _tiled_dot(
+                x_ptr, y_ptr, offs_m, offs_n,
+                stride_x0, stride_x1, stride_y0, stride_y1,
+                D, mask_m, mask_n,
+                BLOCK_M, BLOCK_N, BLOCK_K, ALLOW_TF32,
+            )
+            vals = -coord_scale * dot + bias[None, :]
         vals = tl.where(mask_n[None, :], vals, float("inf"))
 
         # Per-row min + argmin within this tile
@@ -198,7 +210,17 @@ def _c_transform_kernel_impl(
     tl.store(out_idx_ptr + offs_m * stride_out_idx, min_idx, mask=mask_m)
 
 
-# Autotuned version
+# The direct path streams one coordinate at a time. It has no dot-product
+# reduction tile to tune, so only vary the output tile sizes.
+_direct_distance_autotune = triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": 16}, num_warps=4, num_stages=2)
+        for bm, bn in ((32, 32), (32, 64), (64, 64), (64, 128))
+    ],
+    key=["CACHE_KEY_N", "CACHE_KEY_M", "D"],
+)(_c_transform_kernel_impl)
+
+
 _c_transform_kernel_autotune = triton.autotune(
     configs=_c_transform_autotune_configs(),
     key=["CACHE_KEY_N", "CACHE_KEY_M", "D", "ALLOW_TF32", "DTYPE_ID"],
@@ -222,6 +244,7 @@ def c_transform_kernel(
     num_warps: Optional[int] = None,
     num_stages: int = 3,
     autotune: bool = True,
+    _direct_distance: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute streaming min + argmin over the factored cost.
 
@@ -242,6 +265,7 @@ def c_transform_kernel(
         num_warps: Number of warps (disables autotune)
         num_stages: Pipeline stages
         autotune: Enable autotuning
+        _direct_distance: Internal full-distance mode with bias = -psi.
 
     Returns:
         min_vals: Inner minimum values [n], float32
@@ -273,9 +297,11 @@ def c_transform_kernel(
     else:
         dtype_id = 2
 
-    # Ensure contiguous float32
-    x = x.contiguous().float()
-    y = y.contiguous().float()
+    # Keep any common FP64 offset until after subtracting the two sites.
+    wide = _direct_distance and torch.float64 in (x.dtype, y.dtype)
+    dtype = torch.float64 if wide else torch.float32
+    x = x.contiguous().to(dtype)
+    y = y.contiguous().to(dtype)
     bias = bias.contiguous().float()
 
     coord_scale = 2.0 * cost_scale
@@ -313,6 +339,7 @@ def c_transform_kernel(
             D=d,
             ALLOW_TF32=allow_tf32,
             DTYPE_ID=dtype_id,
+            DIRECT_DISTANCE=_direct_distance,
             BLOCK_M=bm,
             BLOCK_N=bn,
             BLOCK_K=bk,
@@ -324,7 +351,8 @@ def c_transform_kernel(
         def grid(meta):
             return (triton.cdiv(n, meta["BLOCK_M"]),)
 
-        _c_transform_kernel_autotune[grid](
+        kernel = _direct_distance_autotune if _direct_distance else _c_transform_kernel_autotune
+        kernel[grid](
             x, y, bias, out_val, out_idx,
             n, m,
             x.stride(0), x.stride(1),
@@ -338,6 +366,7 @@ def c_transform_kernel(
             D=d,
             ALLOW_TF32=allow_tf32,
             DTYPE_ID=dtype_id,
+            DIRECT_DISTANCE=_direct_distance,
         )
 
     launch = _launch_autotune if use_autotune else _launch_manual

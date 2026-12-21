@@ -1,5 +1,7 @@
 """Common utilities shared across kernel modules."""
 
+import math
+from numbers import Integral
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
@@ -36,12 +38,29 @@ def dampening(eps: float, rho: Optional[float]) -> float:
     return 1.0 / (1.0 + eps / rho)
 
 
+def validate_iterations(value, name):
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+
+
+def validate_positive(value, name):
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and positive.")
+
+
+def validate_weights(w, name, *, probability=False):
+    total = w.float().sum(-1, keepdim=True)
+    valid = (w >= 0).all() & torch.isfinite(total).all() & (total > 0).all()
+    if w.numel() == 0 or not bool(valid):
+        raise ValueError(f"Expected finite nonnegative weights {name} with positive mass in every batch.")
+    if probability and not torch.allclose(total, torch.ones_like(total), atol=1e-6, rtol=1e-5):
+        raise ValueError("normalize=False requires probability weights summing to one.")
+    return total
+
+
 def log_weights(w: torch.Tensor) -> torch.Tensor:
     """Convert weights to log domain, handling zeros safely."""
-    w = w.float()
-    out = w.log()
-    out = torch.where(w > 0, out, torch.full_like(out, -100000.0))
-    return out
+    return w.float().log()
 
 
 def max_diameter(x: torch.Tensor, y: torch.Tensor) -> float:
@@ -70,15 +89,16 @@ def epsilon_schedule(
     Returns:
         Sequence of epsilon values from diameter^p down to blur^p.
     """
-    if diameter <= 0:
-        raise ValueError("diameter must be > 0.")
-    if blur <= 0:
-        raise ValueError("blur must be > 0.")
+    if not math.isfinite(diameter) or diameter < 0:
+        raise ValueError("diameter must be finite and nonnegative.")
+    validate_positive(blur, "blur")
     if not (0.0 < scaling < 1.0):
         raise ValueError("scaling must be in (0, 1).")
 
     # Match GeomLoss: final eps = blur^p
     final_eps = blur ** p
+    if diameter == 0:
+        return [final_eps]
     log_final = p * np.log(blur)
 
     eps_list = [diameter**p]
@@ -165,7 +185,6 @@ def _apply_mat_autotune_configs() -> Sequence[triton.Config]:
     Curated configs based on tuning experiments. Includes:
     - Small BLOCK_D (16-64): For typical d <= 64 dimensions
     - Medium BLOCK_D (128-256): For d up to 256
-    - Large BLOCK_D (512-2048): For high-dimensional features (d > 256)
 
     Config pruning functions filter these at runtime based on actual D
     to avoid compiling wasteful or invalid configs.
@@ -197,35 +216,18 @@ def _apply_mat_autotune_configs() -> Sequence[triton.Config]:
         # Configs with BLOCK_D=256 for d >= 256 (reduced BLOCK_M/N for register pressure)
         triton.Config({"BLOCK_M": 32, "BLOCK_N": 32, "BLOCK_K": 64, "BLOCK_D": 256}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 64, "BLOCK_D": 256}, num_warps=4, num_stages=2),
-        # Configs with BLOCK_D=512 for d >= 512
-        triton.Config({"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 64, "BLOCK_D": 512}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 16, "BLOCK_K": 64, "BLOCK_D": 512}, num_warps=4, num_stages=2),
-        # Configs with BLOCK_D=1024 for d >= 1024
-        triton.Config({"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 64, "BLOCK_D": 1024}, num_warps=4, num_stages=2),
-        # Configs with BLOCK_D=2048 for d >= 2048
-        triton.Config({"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 32, "BLOCK_D": 2048}, num_warps=4, num_stages=2),
     ]
 
 
 def _apply_mat_prune_configs(configs, named_args, **kwargs):
-    """Prune apply_plan_mat autotune configs for given D.
-
-    Unlike mat5, these kernels DO tile over D (2D grid), so BLOCK_D can be < D.
-    We only prune excessively large BLOCK_D configs to reduce compile time.
-    """
-    D = named_args.get("D", 64)
-    # Upper bound: BLOCK_D should be <= max(D, 64) to avoid wasteful configs
-    # For small D, allow up to 64; for large D, allow up to D itself
-    max_block_d = max(D, 64)
-
-    pruned = [
-        cfg for cfg in configs
-        if cfg.kwargs.get("BLOCK_D", 16) <= max_block_d
-    ]
-
-    # Safety: if all configs pruned, keep smallest ones
-    if not pruned:
-        min_block_d = min(cfg.kwargs.get("BLOCK_D", 16) for cfg in configs)
-        pruned = [cfg for cfg in configs if cfg.kwargs.get("BLOCK_D", 16) == min_block_d]
-
-    return pruned
+    """Bound the output tile size. Both matrix kernels tile the feature axis."""
+    d = kwargs.get("D", named_args.get("D"))
+    if d is None or d <= 0:
+        raise ValueError("A positive feature dimension D is required for autotuning.")
+    # Keep at least one tile for small features. Very wide accumulators can
+    # exhaust shared memory even for a valid matrix shape.
+    limit = min(256, max(64, d))
+    selected = [cfg for cfg in configs if cfg.kwargs["BLOCK_D"] <= limit]
+    if not selected:
+        raise ValueError(f"No usable feature tiles for D={d}.")
+    return selected
