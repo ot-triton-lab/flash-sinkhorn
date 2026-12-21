@@ -43,8 +43,12 @@ grad_x = torch.autograd.grad(value, x)[0]
 ```
 
 `half_cost=True` selects squared distance divided by two; `debias=True` gives the balanced Sinkhorn
-divergence. For large balanced 3-D clouds, use `backend="multiscale"`; it currently returns forward costs
-and potentials, with no gradients. See the
+divergence.
+
+**FlashSinkhorn 2 (FS2, `backend="multiscale"`) is forward-only.** It returns costs or detached
+potentials for large balanced 3-D clouds. It does not support gradients or Hessian-vector products
+(HVPs). For x-only HVPs of the raw OT cost, use `symmetric` or `alternating` with `debias=False`,
+fixed targets and weights, and no label cost. See the
 [multiscale notebook](https://github.com/ot-triton-lab/flash-sinkhorn/blob/main/examples/scale/plot_multiscale_3d.ipynb).
 
 By default, dense backends subtract the joint centroid before rounding to TF32 for cost evaluation.

@@ -131,9 +131,10 @@ potential conversions used for GeomLoss and OTT-JAX comparisons.
 6. **Then measure speed.** Separate the first call from repeated calls, synchronize CUDA for timing, and report
    the actual device and memory use.
 
-For second derivatives, the supported `SamplesLoss` HVP is x-only with `debias=False`, no y gradient, and no
-label cost. It uses an iterative linear solve whose convergence warnings matter. `SamplesLoss(autotune=False)`
-controls forward and first-derivative kernels; its HVP path currently has its own default tuning behavior.
+FlashSinkhorn 2 (FS2, `backend="multiscale"`) does not support Hessian-vector products (HVPs).
+Use `symmetric` or `alternating` for second derivatives with respect to x. Set `debias=False`, keep y
+and the weights fixed, and omit label costs. Check the iterative solver’s convergence warnings.
+`SamplesLoss(autotune=False)` also controls the dense HVP kernels.
 The [curvature tutorial](../advanced/plot_hvp_newton.py) demonstrates a small parameter model with these limits
 made explicit.
 

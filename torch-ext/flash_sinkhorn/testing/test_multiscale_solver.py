@@ -474,6 +474,15 @@ def test_envelope_norm_is_taken_in_fp64():
 
 
 @cuda
+def test_multiscale_rejects_hvp():
+    """Autograd enables gradients on the primal even when the original tensor is detached."""
+    x, y = clustered(64, 14), clustered(64, 15)
+    loss = SamplesLoss(backend="multiscale", hvp_max_cg_iter=3)
+    with pytest.raises(NotImplementedError, match=r'multiscale.*Hessian-vector products.*HVP'):
+        torch.autograd.functional.hvp(lambda z: loss(z, y), x, torch.ones_like(x))
+
+
+@cuda
 def test_argument_validation(monkeypatch):
     with pytest.raises(ValueError, match="tol applies only"):
         SamplesLoss("sinkhorn", tol=1e-3)
@@ -499,7 +508,7 @@ def test_argument_validation(monkeypatch):
         warnings.simplefilter("ignore", RuntimeWarning)  # accuracy is not the point here
         f, g = SamplesLoss("sinkhorn", blur=0.1, backend="multiscale", potentials=True)(
             x.clone().requires_grad_(), y)
-    assert f.shape == g.shape == (1024,) and not f.requires_grad
+    assert f.shape == g.shape == (1024,) and not f.requires_grad and not g.requires_grad
 
     a = uniform_weights(1024)
     with pytest.raises(ValueError, match="sum to one"):

@@ -207,6 +207,10 @@ values. This changes the solved coordinates; FP32 arithmetic error remains.
 
 #### HVP / Double Backward (Advanced)
 
+**FlashSinkhorn 2 (FS2, `backend="multiscale"`) does not support Hessian-vector products (HVPs).**
+The `hvp_*` options below apply only to `backend="symmetric"` and `backend="alternating"`.
+They cannot enable double backward on FS2.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `hvp_tau2` | `float` | `1e-5` | Tikhonov regularization for HVP stability. |
@@ -349,7 +353,7 @@ x = torch.randn(4096, 64, device="cuda", requires_grad=True)
 y = torch.randn(4096, 64, device="cuda")
 v = torch.randn_like(x)
 
-loss = SamplesLoss("sinkhorn", blur=0.1)
+loss = SamplesLoss("sinkhorn", backend="symmetric", blur=0.1, debias=False)
 cost = loss(x, y)
 
 # Double backward for HVP
@@ -456,9 +460,11 @@ three solves. For a single solve it still refers to the cross term.
   launch options and the `hvp_*` options do not apply.
 - Balanced OT only; `debias` and `half_cost` are supported, and each of the three debiased
   problems is checked against `tol` separately (the warning names any that is not confirmed).
-- Forward only: `potentials=True` returns potentials without autograd (those of OT(a, b),
-  not debiased, as with the symmetric backend), and the cost path raises for inputs
-  that require gradients.
+- **FS2 is forward-only.** It does not support gradients or Hessian-vector products (HVPs).
+  When a coordinate or weight tensor requires gradients, the cost call raises
+  `NotImplementedError` before solving. This includes `torch.autograd.functional.hvp`.
+  With `potentials=True`, the call returns detached potentials for OT(a, b), even with
+  `debias=True`.
 - The coarse cells are kept at most 9 blurs wide where the cell-count limits allow it, even
   beyond the L2 budget but never beyond twice it: wider cells can lift potentials that leave rows
   so short of mass that the fine masks prune them whole, and the dense coarse updates cost the

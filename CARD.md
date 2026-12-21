@@ -12,7 +12,9 @@ tags:
 FlashSinkhorn provides streaming entropic optimal-transport kernels for PyTorch
 and Triton. It computes squared-Euclidean Sinkhorn losses without materializing
 the full cost matrix. FlashSinkhorn 2 provides its multiscale, block-sparse method
-for large balanced 3-D point clouds, with forward costs and potentials.
+for large balanced 3-D point clouds. This backend (`backend="multiscale"`) returns
+forward costs or detached potentials. It does not support gradients or
+Hessian-vector products (HVPs).
 
 Source code, documentation, and issues live in the GitHub repository:
 [ot-triton-lab/flash-sinkhorn](https://github.com/ot-triton-lab/flash-sinkhorn).

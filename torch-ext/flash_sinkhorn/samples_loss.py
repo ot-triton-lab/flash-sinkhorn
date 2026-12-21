@@ -288,8 +288,12 @@ class SamplesLoss(torch.nn.Module):
       updates, returning once a sampled check finds the marginal residual
       max(||P1 - a||_1, ||P^T 1 - b||_1) below `tol` (default 5e-3). It solves the
       centered, TF32-rounded clouds at eps = blur**2 with its own annealing schedule.
-      Supports: balanced OT, debiasing, half_cost, potentials. Forward only (no
-      gradients); no unbalanced OT, label cost or batched inputs.
+      FlashSinkhorn 2 (FS2) supports forward costs and detached potentials only.
+      It accepts balanced, unbatched inputs without labels, with optional
+      debiasing and half-cost scaling.
+      It does not support gradients or Hessian-vector products (HVPs). For
+      x-only HVPs of the raw, unlabelled OT cost, use the symmetric or
+      alternating backend with fixed y and weights.
 
     The implementation returns either:
     - a scalar OT cost (default), or
@@ -637,7 +641,12 @@ class SamplesLoss(torch.nn.Module):
         if parsed.x.shape[-1] != 3 or parsed.y.shape[-1] != 3:
             raise ValueError('backend="multiscale" supports three-dimensional point clouds.')
         if not self.potentials and any(t.requires_grad for t in (parsed.x, parsed.y, parsed.a, parsed.b)):
-            raise NotImplementedError('backend="multiscale" does not support gradients.')
+            raise NotImplementedError(
+                'FlashSinkhorn 2 (FS2, backend="multiscale") is forward-only. '
+                'It does not support gradients or Hessian-vector products (HVPs). '
+                'For x-only HVPs of the raw OT cost, use backend="symmetric" or '
+                'backend="alternating" with debias=False, fixed y and weights, and no label cost.'
+            )
         # The solver uses the full cost ||x - y||^2; a scaled cost s * ||x - y||^2 at eps is the
         # full-cost problem at eps / s, with potentials scaled by s.
         s = self.cost_scale
