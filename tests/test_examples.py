@@ -6,6 +6,7 @@ They need a CUDA GPU and matplotlib. To run this file alone, use
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -104,17 +105,21 @@ def test_transport_barycentric_targets_average_the_target_points(solved):
 
 
 def run(script, cwd, **env):
-    return subprocess.run([sys.executable, str(ROOT / "examples" / script)], cwd=cwd, capture_output=True,
+    return subprocess.run([sys.executable, str(script)], cwd=cwd, capture_output=True,
                           text=True, timeout=1800, env=dict(os.environ, MPLBACKEND="Agg", **env))
 
 
 @needs_gpu
 @pytest.mark.parametrize("script", sorted(EXAMPLES))
 def test_example_runs_at_scale_and_rewrites_its_figures(script, tmp_path):
-    images = (ROOT / "examples" / script).parent / "images"
+    # Scripts save next to __file__. Keep the reference images embedded in
+    # the committed notebooks intact, including plots of measured timings.
+    gallery = shutil.copytree(ROOT / "examples", tmp_path / "examples",
+                              ignore=shutil.ignore_patterns("__pycache__", "*.ipynb"))
+    images = (gallery / script).parent / "images"
     before = {name: (images / name).stat().st_mtime_ns if (images / name).exists() else None
               for name in EXAMPLES[script]}
-    result = run(script, cwd=tmp_path)
+    result = run(gallery / script, cwd=tmp_path)
     assert result.returncode == 0, result.stderr[-4000:]
     for name, mtime in before.items():
         assert (images / name).exists(), f"{script} did not write images/{name}"
@@ -126,6 +131,7 @@ def test_example_runs_at_scale_and_rewrites_its_figures(script, tmp_path):
 
 
 def test_examples_say_when_there_is_no_gpu(tmp_path):
-    result = run("getting_started/plot_sinkhorn_basics.py", cwd=tmp_path, CUDA_VISIBLE_DEVICES="")
+    script = ROOT / "examples/getting_started/plot_sinkhorn_basics.py"
+    result = run(script, cwd=tmp_path, CUDA_VISIBLE_DEVICES="")
     assert result.returncode != 0
     assert "needs a CUDA GPU" in result.stderr
