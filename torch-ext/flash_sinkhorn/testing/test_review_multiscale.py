@@ -47,3 +47,9 @@ def test_diagnostics_are_for_the_returned_plan():
     result = marginal_errors(x, x, a, a, zeros, zeros, 1.)
     assert result["row_l1"] == pytest.approx(.42 * (1. - torch.exp(torch.tensor(-1.)).item()))
     assert result["row_l1"] == pytest.approx(result["col_l1"])
+
+
+def test_cpu_csr_capacity_is_the_index_limit():
+    from flash_sinkhorn.multiscale.block_mask import CSR_INDEX_MAX, csr_capacity
+
+    assert csr_capacity(16, 16, torch.device("cpu")) == CSR_INDEX_MAX

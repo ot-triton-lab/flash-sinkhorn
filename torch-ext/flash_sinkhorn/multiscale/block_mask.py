@@ -273,7 +273,7 @@ def screen_fill(screen: dict, counts: Tensor, r0: int, r1: int) -> Tuple[Tensor,
 def csr_capacity(N_B: int, M_B: int, device: torch.device) -> int:
     """Largest entry count one CSR may have: int32 indices and the memory admission of :func:`csr_memory_admission`."""
     if device.type != "cuda":
-        return
+        return CSR_INDEX_MAX
     free, _ = torch.cuda.mem_get_info(device)
     available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
     by_memory = (CSR_MEMORY_FRACTION * available - CSR_BYTES_PER_ROW * (N_B + M_B + 2)) // CSR_BYTES_PER_ENTRY
