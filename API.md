@@ -449,9 +449,11 @@ Each entry in `info.checks` includes the screening scores, candidate index and
 a `confirmation` record when the screen passes. A failed solve returns the
 lowest finite first-stage score among all candidates, including the first lift.
 Use `loss.last_multiscale_result.xy`, `.xx`, `.yy` and `.all_accepted` for the
-most recent call. Unused self terms are `None`. For a debiased scalar,
-`last_multiscale_info` now refers to this aggregate and `.accepted` checks all
-three solves. For a single solve it still refers to the cross term.
+most recent call. Unused self terms are `None`. `last_multiscale_info` always
+refers to the same `MultiscaleInfo` object as `last_multiscale_result.xy`.
+Its `.stop`, `.checks` and `.accepted` describe only the cross solve. With
+`debias=True`, use `loss.last_multiscale_result.all_accepted` to check all three
+solves. It can be false even when the cross solve succeeded.
 
 - It solves the **centered, TF32-rounded** clouds at `eps = blur**2`, with its own
   annealing schedule. `allow_tf32=False`, `truncate_tf32=False`, `use_epsilon_scaling=False`, `eps`, `eps_list`,

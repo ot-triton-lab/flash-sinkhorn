@@ -274,13 +274,20 @@ def test_adapter_eps_potentials_debias_and_warning(monkeypatch):
     f, g = loss(x, y)
     assert calls == [(256, 128, pytest.approx(0.1**2 / 0.5), 1e-3)]
     assert torch.equal(f, torch.full_like(f, 0.5)) and torch.equal(g, torch.full_like(g, 1.0))
-    assert loss.last_multiscale_info.accepted
+    assert loss.last_multiscale_info is loss.last_multiscale_result.xy
+    assert loss.last_multiscale_info.accepted and loss.last_multiscale_result.all_accepted
+    assert loss.last_multiscale_result.xx is None and loss.last_multiscale_result.yy is None
 
     calls.clear()
     loss = SamplesLoss("sinkhorn", blur=0.1, backend="multiscale", debias=True)
     with pytest.warns(RuntimeWarning, match="1 solve"):
         cost = loss(x, y)
-    assert not loss.last_multiscale_info.accepted
+    # The legacy field describes xy, including its complete diagnostics.
+    # Here yy failed independently, so only the aggregate must be false.
+    info = loss.last_multiscale_info
+    assert isinstance(info, MultiscaleInfo) and info is loss.last_multiscale_result.xy
+    assert info.stop == "accepted" and info.accepted and info.checks == []
+    assert info.fine_work == 0 and info.envelope is None
     assert not loss.last_multiscale_result.all_accepted
     assert loss.last_multiscale_result.xy.accepted and loss.last_multiscale_result.xx.accepted
     assert not loss.last_multiscale_result.yy.accepted

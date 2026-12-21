@@ -629,7 +629,8 @@ class SamplesLoss(torch.nn.Module):
         ``eps = blur**2``, until its sampled check finds the marginal residual below
         ``tol`` or it stops unconfirmed and warns; it uses its own annealing schedule,
         so ``scaling`` is not used. With ``debias=True`` each of the three problems is
-        checked against ``tol`` separately.
+        checked against ``tol`` separately. ``last_multiscale_info`` always describes
+        the cross solve. ``last_multiscale_result.all_accepted`` covers every solve.
         """
         from .multiscale import MultiscaleResult, solve_multiscale
         from .multiscale._preprocess import preprocess_coordinates
@@ -675,7 +676,8 @@ class SamplesLoss(torch.nn.Module):
                 fy, gy, yy = solve(y, y, b, b, "OT(b, b)")
                 result = result - 0.5 * ((a * fx).sum() + (a * gx).sum()) - 0.5 * ((b * fy).sum() + (b * gy).sum())
         self.last_multiscale_result = MultiscaleResult(xy, xx, yy)
-        self.last_multiscale_info = xy if xx is None else self.last_multiscale_result
+        # Preserve the original cross-solve interface even for debiased costs.
+        self.last_multiscale_info = xy
         if not_accepted:
             stops = "; ".join(f"{name} stopped as {info.stop} and returned {info.returned}@{info.returned_step} "
                               f"({info.detail})" for name, info in not_accepted)

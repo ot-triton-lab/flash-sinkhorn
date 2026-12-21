@@ -88,13 +88,14 @@ when interpreting the TF32 curves. The [convergence example](plot_convergence.py
 `threshold` in the dense backends checks changes in potentials at the target epsilon. It does not certify
 a marginal-residual bound. A warning that a check was not confirmed means the requested test did not pass;
 it should influence how you use the result. The multiscale backend has a different, sampled marginal check
-controlled by `tol`, and returns its status in `last_multiscale_info`.
+controlled by `tol`. `last_multiscale_info` reports the cross solve. For a debiased scalar,
+check `last_multiscale_result.all_accepted` to include both self solves.
 
 ### Precision and the coordinates being solved
 
 By default, dense `SamplesLoss` centres FP32/FP64 input coordinates and rounds them to TF32 before evaluating
 norms and TF32 dot products. `truncate_tf32=None` follows `allow_tf32`. The rounding has an identity autograd
-derivative; FP32 arithmetic error still remains. fp16/bf16 inputs receive no additional rounding.
+derivative. FP16 and BF16 inputs also undergo rounding after centring promotes them to FP32.
 
 For an FP32 comparison on unrounded centred coordinates, use `allow_tf32=False`. For a controlled comparison,
 hold the inputs, weights, cost convention, epsilon schedule and objective fixed. `truncate_tf32=False` with
