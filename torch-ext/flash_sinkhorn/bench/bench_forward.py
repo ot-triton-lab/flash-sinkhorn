@@ -71,12 +71,14 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from functools import partial
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 import torch
+
+from flash_sinkhorn.bench._results import Measurement, check_finite, measured
 
 
 def _preload_cuda_libs() -> None:
@@ -146,20 +148,18 @@ def _nvtx_range(message: str, *, enabled: bool) -> None:
 
 
 @dataclass
-class TimingResult:
-    """Timing measurement result."""
-    method: str
-    n: int
-    m: int
-    d: int
-    eps: float
-    mean_ms: float
-    std_ms: float
-    min_ms: float
-    max_ms: float
-    median_ms: float
-    peak_memory_mb: float  # Peak GPU memory during benchmark
-    oom: bool
+class TimingResult(Measurement):
+    mean_ms: Optional[float] = None
+    std_ms: Optional[float] = None
+    min_ms: Optional[float] = None
+    max_ms: Optional[float] = None
+    median_ms: Optional[float] = None
+    peak_memory_mb: Optional[float] = None
+    oom: bool = False
+    status: str = "ok"
+    error_type: str = ""
+    error_message: str = ""
+    requested_iterations: Optional[int] = None
 
 
 @dataclass
@@ -177,12 +177,7 @@ class JITOverheadResult:
 
 def timing_result_to_json(r: TimingResult) -> str:
     """Serialize TimingResult to a JSON string (one line)."""
-    return json.dumps({
-        "method": r.method, "n": r.n, "m": r.m, "d": r.d, "eps": r.eps,
-        "mean_ms": r.mean_ms, "std_ms": r.std_ms, "min_ms": r.min_ms,
-        "max_ms": r.max_ms, "median_ms": r.median_ms,
-        "peak_memory_mb": r.peak_memory_mb, "oom": r.oom,
-    })
+    return json.dumps(asdict(r), allow_nan=False)
 
 
 def timing_result_from_json(line: str) -> TimingResult:
@@ -203,7 +198,8 @@ def bench_with_stats(
 
     Returns: (mean_ms, std_ms, min_ms, max_ms, median_ms)
     """
-    for _ in range(warmup):
+    check_finite(fn())
+    for _ in range(max(0, warmup - 1)):
         fn()
     torch.cuda.synchronize()
 
@@ -224,7 +220,7 @@ def bench_with_stats(
     times_t = torch.tensor(times)
     return (
         times_t.mean().item(),
-        times_t.std().item(),
+        times_t.std(unbiased=False).item(),
         times_t.min().item(),
         times_t.max().item(),
         times_t.median().item(),
@@ -235,6 +231,7 @@ def bench_with_stats(
 # FlashSinkhorn Benchmarks
 # =============================================================================
 
+@measured(TimingResult, "flash_{backend}")
 def bench_flashsinkhorn(
     n: int, m: int, d: int, eps: float, n_iters: int,
     device: torch.device, warmup: int, rep: int,
@@ -279,28 +276,26 @@ def bench_flashsinkhorn(
     method_name = f"flash_{backend}"
 
     def run():
-        _ = loss_fn(a, x, b, y)
+        return loss_fn(a, x, b, y)
 
-    try:
-        # Measure peak memory during benchmark
-        torch.cuda.reset_peak_memory_stats(device)
-        mean, std, min_t, max_t, median = bench_with_stats(
-            run,
-            warmup,
-            rep,
-            nvtx=nvtx,
-            nvtx_label=f"{method_name} n={n} d={d} eps={eps} iters={n_iters}",
-        )
-        peak_memory_mb = torch.cuda.max_memory_allocated(device) / 1e6
-        return TimingResult(method_name, n, m, d, eps, mean, std, min_t, max_t, median, peak_memory_mb, oom=False)
-    except torch.cuda.OutOfMemoryError:
-        return TimingResult(method_name, n, m, d, eps, float("inf"), 0, 0, 0, 0, 0, oom=True)
+    # Measure peak memory during benchmark
+    torch.cuda.reset_peak_memory_stats(device)
+    mean, std, min_t, max_t, median = bench_with_stats(
+        run,
+        warmup,
+        rep,
+        nvtx=nvtx,
+        nvtx_label=f"{method_name} n={n} d={d} eps={eps} iters={n_iters}",
+    )
+    peak_memory_mb = torch.cuda.max_memory_allocated(device) / 1e6
+    return TimingResult(method_name, n, m, d, eps, mean, std, min_t, max_t, median, peak_memory_mb, oom=False)
 
 
 # =============================================================================
 # GeomLoss Benchmarks
 # =============================================================================
 
+@measured(TimingResult, "geomloss_online")
 def bench_geomloss_online(
     n: int, m: int, d: int, eps: float, n_iters: int,
     device: torch.device, warmup: int, rep: int,
@@ -314,10 +309,7 @@ def bench_geomloss_online(
 
     Cost convention: SqDist(X,Y) = ||x-y||² (full squared Euclidean, matches FlashSinkhorn).
     """
-    try:
-        from pykeops.torch import generic_logsumexp  # noqa: F401 - needed by lse_genred
-    except ImportError:
-        return TimingResult("geomloss_online", n, m, d, eps, float("inf"), 0, 0, 0, 0, 0, oom=True)
+    from pykeops.torch import generic_logsumexp  # noqa: F401 - needed by lse_genred
 
     from geomloss._legacy.sinkhorn_divergence import log_weights, sinkhorn_loop
     from geomloss._legacy.sinkhorn_samples import lse_genred, softmin_online
@@ -340,39 +332,34 @@ def bench_geomloss_online(
     C_xy = (x, y.detach())
     C_yx = (y, x.detach())
 
-    try:
-        sinkhorn_loop(
-            softmin, a_log, b_log, None, None,
-            C_xy, C_yx, eps_list,
-            rho=None, debias=False, last_extrapolation=False,
-        )
-        torch.cuda.synchronize()
-    except Exception:
-        return TimingResult("geomloss_online", n, m, d, eps, float("inf"), 0, 0, 0, 0, 0, oom=True)
+    sinkhorn_loop(
+        softmin, a_log, b_log, None, None,
+        C_xy, C_yx, eps_list,
+        rho=None, debias=False, last_extrapolation=False,
+    )
+    torch.cuda.synchronize()
 
     def run():
-        sinkhorn_loop(
+        return sinkhorn_loop(
             softmin, a_log, b_log, None, None,
             C_xy, C_yx, eps_list,
             rho=None, debias=False, last_extrapolation=False,
         )
 
-    try:
-        # Measure peak memory during benchmark
-        torch.cuda.reset_peak_memory_stats(device)
-        mean, std, min_t, max_t, median = bench_with_stats(
-            run,
-            warmup,
-            rep,
-            nvtx=nvtx,
-            nvtx_label=f"geomloss_online n={n} d={d} eps={eps} iters={n_iters}",
-        )
-        peak_memory_mb = torch.cuda.max_memory_allocated(device) / 1e6
-        return TimingResult("geomloss_online", n, m, d, eps, mean, std, min_t, max_t, median, peak_memory_mb, oom=False)
-    except torch.cuda.OutOfMemoryError:
-        return TimingResult("geomloss_online", n, m, d, eps, float("inf"), 0, 0, 0, 0, 0, oom=True)
+    # Measure peak memory during benchmark
+    torch.cuda.reset_peak_memory_stats(device)
+    mean, std, min_t, max_t, median = bench_with_stats(
+        run,
+        warmup,
+        rep,
+        nvtx=nvtx,
+        nvtx_label=f"geomloss_online n={n} d={d} eps={eps} iters={n_iters}",
+    )
+    peak_memory_mb = torch.cuda.max_memory_allocated(device) / 1e6
+    return TimingResult("geomloss_online", n, m, d, eps, mean, std, min_t, max_t, median, peak_memory_mb, oom=False)
 
 
+@measured(TimingResult, "geomloss_tensorized")
 def bench_geomloss_tensorized(
     n: int, m: int, d: int, eps: float, n_iters: int,
     device: torch.device, warmup: int, rep: int,
@@ -412,32 +399,30 @@ def bench_geomloss_tensorized(
     softmin = partial(softmin_tensorized)
 
     def run():
-        sinkhorn_loop(
+        return sinkhorn_loop(
             softmin, a_log, b_log, None, None,
             C_xy, C_yx, eps_list,
             rho=None, debias=False, last_extrapolation=False,
         )
 
-    try:
-        # Measure peak memory during benchmark
-        torch.cuda.reset_peak_memory_stats(device)
-        mean, std, min_t, max_t, median = bench_with_stats(
-            run,
-            warmup,
-            rep,
-            nvtx=nvtx,
-            nvtx_label=f"geomloss_tensorized n={n} d={d} eps={eps} iters={n_iters}",
-        )
-        peak_memory_mb = torch.cuda.max_memory_allocated(device) / 1e6
-        return TimingResult("geomloss_tensorized", n, m, d, eps, mean, std, min_t, max_t, median, peak_memory_mb, oom=False)
-    except torch.cuda.OutOfMemoryError:
-        return TimingResult("geomloss_tensorized", n, m, d, eps, float("inf"), 0, 0, 0, 0, 0, oom=True)
+    # Measure peak memory during benchmark
+    torch.cuda.reset_peak_memory_stats(device)
+    mean, std, min_t, max_t, median = bench_with_stats(
+        run,
+        warmup,
+        rep,
+        nvtx=nvtx,
+        nvtx_label=f"geomloss_tensorized n={n} d={d} eps={eps} iters={n_iters}",
+    )
+    peak_memory_mb = torch.cuda.max_memory_allocated(device) / 1e6
+    return TimingResult("geomloss_tensorized", n, m, d, eps, mean, std, min_t, max_t, median, peak_memory_mb, oom=False)
 
 
 # =============================================================================
 # OTT-JAX Benchmarks
 # =============================================================================
 
+@measured(TimingResult, "ott_jax_online")
 def bench_ott_jax_online(
     n: int, m: int, d: int, eps: float, n_iters: int,
     device: torch.device, warmup: int, rep: int,
@@ -457,17 +442,14 @@ def bench_ott_jax_online(
     Timing methodology: Wall-clock time with block_until_ready() synchronization.
     JAX lacks a CUDA event API, so wall-clock includes minor Python/dispatch overhead (~1-5%).
 
-    Memory: JAX doesn't expose easy peak memory tracking like PyTorch, so we report 0.
+    JAX peak memory is left unmeasured.
     """
-    try:
-        import jax
-        import jax.numpy as jnp
-        from jax import config as jax_config
-        from ott.geometry import pointcloud
-        from ott.problems.linear import linear_problem
-        from ott.solvers.linear import sinkhorn
-    except ImportError:
-        return None
+    import jax
+    import jax.numpy as jnp
+    from jax import config as jax_config
+    from ott.geometry import pointcloud
+    from ott.problems.linear import linear_problem
+    from ott.solvers.linear import sinkhorn
 
     # Match PyTorch TF32 setting for fair comparison
     jax_precision = "default" if allow_tf32 else "highest"
@@ -502,11 +484,9 @@ def bench_ott_jax_online(
         out = solve()
         return jax.block_until_ready(out.f)
 
-    try:
-        for _ in range(warmup):
-            run()
-    except Exception:
-        return TimingResult("ott_jax_online", n, m, d, eps, float("inf"), 0, 0, 0, 0, 0, oom=True)
+    check_finite(run())
+    for _ in range(max(0, warmup - 1)):
+        run()
 
     # Note: Using wall-clock time because JAX lacks CUDA event API.
     # block_until_ready() ensures GPU sync, but includes Python overhead.
@@ -521,19 +501,19 @@ def bench_ott_jax_online(
             times.append((time.perf_counter() - start) * 1000)
 
     times_t = torch.tensor(times)
-    # JAX doesn't expose easy peak memory tracking; report 0
     return TimingResult(
         "ott_jax_online", n, m, d, eps,
         times_t.mean().item(),
-        times_t.std().item(),
+        times_t.std(unbiased=False).item(),
         times_t.min().item(),
         times_t.max().item(),
         times_t.median().item(),
-        0,  # peak_memory_mb not available for JAX
+        None,  # peak_memory_mb not available for JAX
         oom=False,
     )
 
 
+@measured(TimingResult, "ott_jax_dense")
 def bench_ott_jax_dense(
     n: int, m: int, d: int, eps: float, n_iters: int,
     device: torch.device, warmup: int, rep: int,
@@ -551,15 +531,12 @@ def bench_ott_jax_dense(
 
     Timing/Memory: Same limitations as online mode (wall-clock, no memory tracking).
     """
-    try:
-        import jax
-        import jax.numpy as jnp
-        from jax import config as jax_config
-        from ott.geometry import pointcloud
-        from ott.problems.linear import linear_problem
-        from ott.solvers.linear import sinkhorn
-    except ImportError:
-        return None
+    import jax
+    import jax.numpy as jnp
+    from jax import config as jax_config
+    from ott.geometry import pointcloud
+    from ott.problems.linear import linear_problem
+    from ott.solvers.linear import sinkhorn
 
     # Match PyTorch TF32 setting for fair comparison
     jax_precision = "default" if allow_tf32 else "highest"
@@ -595,11 +572,9 @@ def bench_ott_jax_dense(
         out = solve()
         return jax.block_until_ready(out.f)
 
-    try:
-        for _ in range(warmup):
-            run()
-    except Exception:
-        return TimingResult("ott_jax_dense", n, m, d, eps, float("inf"), 0, 0, 0, 0, 0, oom=True)
+    check_finite(run())
+    for _ in range(max(0, warmup - 1)):
+        run()
 
     # Note: Using wall-clock time because JAX lacks CUDA event API.
     with _nvtx_range(
@@ -613,15 +588,14 @@ def bench_ott_jax_dense(
             times.append((time.perf_counter() - start) * 1000)
 
     times_t = torch.tensor(times)
-    # JAX doesn't expose easy peak memory tracking; report 0
     return TimingResult(
         "ott_jax_dense", n, m, d, eps,
         times_t.mean().item(),
-        times_t.std().item(),
+        times_t.std(unbiased=False).item(),
         times_t.min().item(),
         times_t.max().item(),
         times_t.median().item(),
-        0,  # peak_memory_mb not available for JAX
+        None,  # peak_memory_mb not available for JAX
         oom=False,
     )
 
@@ -990,7 +964,7 @@ def run_forward_benchmark(
                 )
                 results.append(res)
                 if verbose:
-                    status = "OOM" if res.oom else f"{res.mean_ms:.3f} +/- {res.std_ms:.3f} ms"
+                    status = res.status if res.status != "ok" else f"{res.mean_ms:.3f} +/- {res.std_ms:.3f} ms"
                     print(f"  Flash (symmetric):     {status}")
 
             # FlashSinkhorn (alternating backend - OTT-JAX-style Gauss-Seidel updates)
@@ -1001,7 +975,7 @@ def run_forward_benchmark(
                 )
                 results.append(res)
                 if verbose:
-                    status = "OOM" if res.oom else f"{res.mean_ms:.3f} +/- {res.std_ms:.3f} ms"
+                    status = res.status if res.status != "ok" else f"{res.mean_ms:.3f} +/- {res.std_ms:.3f} ms"
                     print(f"  Flash (alternating):   {status}")
 
             # GeomLoss online (KeOps)
@@ -1011,7 +985,7 @@ def run_forward_benchmark(
                 )
                 results.append(res)
                 if verbose:
-                    status = "OOM" if res.oom else f"{res.mean_ms:.3f} +/- {res.std_ms:.3f} ms"
+                    status = res.status if res.status != "ok" else f"{res.mean_ms:.3f} +/- {res.std_ms:.3f} ms"
                     print(f"  GeomLoss KeOps:        {status}")
 
             # GeomLoss tensorized (dense, small sizes only)
@@ -1021,7 +995,7 @@ def run_forward_benchmark(
                 )
                 results.append(res)
                 if verbose:
-                    status = "OOM" if res.oom else f"{res.mean_ms:.3f} +/- {res.std_ms:.3f} ms"
+                    status = res.status if res.status != "ok" else f"{res.mean_ms:.3f} +/- {res.std_ms:.3f} ms"
                     print(f"  GeomLoss Tensorized:   {status}")
 
             # OTT-JAX online
@@ -1032,7 +1006,7 @@ def run_forward_benchmark(
                 if res:
                     results.append(res)
                     if verbose:
-                        status = "OOM" if res.oom else f"{res.mean_ms:.3f} +/- {res.std_ms:.3f} ms"
+                        status = res.status if res.status != "ok" else f"{res.mean_ms:.3f} +/- {res.std_ms:.3f} ms"
                         print(f"  OTT-JAX Online:        {status}")
                 elif verbose:
                     print(f"  OTT-JAX Online:        NOT AVAILABLE")
@@ -1045,7 +1019,7 @@ def run_forward_benchmark(
                 if res:
                     results.append(res)
                     if verbose:
-                        status = "OOM" if res.oom else f"{res.mean_ms:.3f} +/- {res.std_ms:.3f} ms"
+                        status = res.status if res.status != "ok" else f"{res.mean_ms:.3f} +/- {res.std_ms:.3f} ms"
                         print(f"  OTT-JAX Dense:         {status}")
 
             gc.collect()
@@ -1059,21 +1033,10 @@ def save_results_csv(results: List[TimingResult], output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with open(output_path, "w", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow([
-            "method", "n", "m", "d", "eps",
-            "mean_ms", "std_ms", "min_ms", "max_ms", "median_ms", "peak_memory_mb", "oom"
-        ])
-        for r in results:
-            if r.oom or r.mean_ms != r.mean_ms:
-                writer.writerow([r.method, r.n, r.m, r.d, r.eps, "OOM", "", "", "", "", "", True])
-            else:
-                writer.writerow([
-                    r.method, r.n, r.m, r.d, r.eps,
-                    f"{r.mean_ms:.4f}", f"{r.std_ms:.4f}",
-                    f"{r.min_ms:.4f}", f"{r.max_ms:.4f}",
-                    f"{r.median_ms:.4f}", f"{r.peak_memory_mb:.1f}", False
-                ])
+        names = [field.name for field in fields(TimingResult)] + ["git_sha", "package_source"]
+        writer = csv.DictWriter(f, fieldnames=names)
+        writer.writeheader()
+        writer.writerows(r.record() for r in results)
 
     print(f"\nSaved results to {output_path}")
 
@@ -1093,7 +1056,8 @@ def save_speedup_csv(results: List[TimingResult], output_path: Path) -> None:
             writer = csv.writer(f)
             writer.writerow([
                 "n", "flash_symmetric_ms", "flash_alternating_ms", "keops_ms", "ott_jax_ms",
-                "online_vs_keops", "ott_vs_ott_jax"
+                "online_vs_keops", "ott_vs_ott_jax",
+                "flash_symmetric_status", "flash_alternating_status", "keops_status", "ott_jax_status",
             ])
 
             for n in sizes:
@@ -1107,31 +1071,29 @@ def save_speedup_csv(results: List[TimingResult], output_path: Path) -> None:
                 gl_res = gl[0] if gl else None
                 ott_res = ott[0] if ott else None
 
-                flash_symmetric_ms = None if flash_symmetric_res is None or flash_symmetric_res.oom else flash_symmetric_res.mean_ms
-                flash_alternating_ms = None if flash_alternating_res is None or flash_alternating_res.oom else flash_alternating_res.mean_ms
-                gl_ms = None if gl_res is None or gl_res.oom else gl_res.mean_ms
-                ott_ms = None if ott_res is None or ott_res.oom else ott_res.mean_ms
+                flash_symmetric_ms = None if flash_symmetric_res is None or flash_symmetric_res.status != "ok" else flash_symmetric_res.mean_ms
+                flash_alternating_ms = None if flash_alternating_res is None or flash_alternating_res.status != "ok" else flash_alternating_res.mean_ms
+                gl_ms = None if gl_res is None or gl_res.status != "ok" else gl_res.mean_ms
+                ott_ms = None if ott_res is None or ott_res.status != "ok" else ott_res.mean_ms
 
-                def fmt_ms(res: Optional[TimingResult], ms: Optional[float]) -> str:
-                    if res is None:
-                        return "N/A"
-                    if res.oom:
-                        return "OOM"
-                    return f"{ms:.3f}" if ms is not None else "OOM"
+                def fmt_ms(ms: Optional[float]) -> str:
+                    return f"{ms:.3f}" if ms is not None else ""
 
                 def speedup(baseline_ms, our_ms):
-                    if baseline_ms is None or our_ms is None:
-                        return "N/A"
+                    if baseline_ms is None or not our_ms:
+                        return ""
                     return f"{baseline_ms / our_ms:.2f}x"
 
                 writer.writerow([
                     n,
-                    fmt_ms(flash_symmetric_res, flash_symmetric_ms),
-                    fmt_ms(flash_alternating_res, flash_alternating_ms),
-                    fmt_ms(gl_res, gl_ms),
-                    fmt_ms(ott_res, ott_ms),
+                    fmt_ms(flash_symmetric_ms),
+                    fmt_ms(flash_alternating_ms),
+                    fmt_ms(gl_ms),
+                    fmt_ms(ott_ms),
                     speedup(gl_ms, flash_symmetric_ms),
                     speedup(ott_ms, flash_alternating_ms),
+                    *(r.status if r is not None else "" for r in
+                      (flash_symmetric_res, flash_alternating_res, gl_res, ott_res)),
                 ])
 
         print(f"Saved speedup table to {csv_path}")
@@ -1169,17 +1131,17 @@ def print_summary(results: List[TimingResult]) -> None:
             gl_res = gl[0] if gl else None
             ott_res = ott[0] if ott else None
 
-            flash_symmetric_ms = None if flash_symmetric_res is None or flash_symmetric_res.oom else flash_symmetric_res.mean_ms
-            flash_alternating_ms = None if flash_alternating_res is None or flash_alternating_res.oom else flash_alternating_res.mean_ms
-            gl_ms = None if gl_res is None or gl_res.oom else gl_res.mean_ms
-            ott_ms = None if ott_res is None or ott_res.oom else ott_res.mean_ms
+            flash_symmetric_ms = None if flash_symmetric_res is None or flash_symmetric_res.status != "ok" else flash_symmetric_res.mean_ms
+            flash_alternating_ms = None if flash_alternating_res is None or flash_alternating_res.status != "ok" else flash_alternating_res.mean_ms
+            gl_ms = None if gl_res is None or gl_res.status != "ok" else gl_res.mean_ms
+            ott_ms = None if ott_res is None or ott_res.status != "ok" else ott_res.mean_ms
 
             def fmt_cell(res: Optional[TimingResult], ms: Optional[float]) -> str:
                 if res is None:
                     return "N/A"
-                if res.oom:
-                    return "OOM"
-                return f"{ms:0.2f}" if ms is not None else "OOM"
+                if res.status != "ok":
+                    return res.status
+                return f"{ms:0.2f}" if ms is not None else "N/A"
 
             print(f"{n:>8d}", end="")
             print(f"  {fmt_cell(flash_symmetric_res, flash_symmetric_ms):>10s}", end="")
@@ -1188,13 +1150,13 @@ def print_summary(results: List[TimingResult]) -> None:
             print(f"  {fmt_cell(ott_res, ott_ms):>10s}", end="")
 
             # Speedup: flash_symmetric vs KeOps
-            if flash_symmetric_ms is not None and gl_ms is not None:
+            if flash_symmetric_ms and gl_ms is not None:
                 print(f"  {gl_ms/flash_symmetric_ms:>11.1f}x", end="")
             else:
                 print(f"  {'N/A':>12s}", end="")
 
             # Speedup: flash_alternating vs OTT-JAX
-            if flash_alternating_ms is not None and ott_ms is not None:
+            if flash_alternating_ms and ott_ms is not None:
                 print(f"  {ott_ms/flash_alternating_ms:>11.1f}x")
             else:
                 print(f"  {'N/A':>12s}")
@@ -1313,7 +1275,6 @@ def verify_loss_parity(
 
     # OTT-JAX loss
     try:
-        import jax
         import jax.numpy as jnp
         from jax import config as jax_config
         from ott.geometry import pointcloud
@@ -1423,9 +1384,15 @@ def run_forward_benchmark_subprocess(
         if args.only is not None:
             cmd.extend(["--only", args.only])
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            results.append(TimingResult.failure("subprocess", n, n, d, args.eps, exc))
+            continue
 
         if proc.returncode != 0:
+            reason = RuntimeError(f"exit {proc.returncode} {proc.stderr[-320:]}")
+            results.append(TimingResult.failure("subprocess", n, n, d, args.eps, reason))
             print(f" FAILED (exit code {proc.returncode})", file=sys.stderr)
             if proc.stderr.strip():
                 # Show last few lines of stderr for debugging
@@ -1449,8 +1416,8 @@ def run_forward_benchmark_subprocess(
         # Print summary of timing for this size
         parts = []
         for r in sub_results:
-            if r.oom:
-                parts.append(f"{r.method}: OOM")
+            if r.status != "ok":
+                parts.append(f"{r.method}: {r.status}")
             else:
                 parts.append(f"{r.method}: {r.mean_ms:.1f} ms")
         summary = ", ".join(parts) if parts else "no results"
