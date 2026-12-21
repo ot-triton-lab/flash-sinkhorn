@@ -11,10 +11,12 @@ tags:
 
 FlashSinkhorn provides streaming entropic optimal-transport kernels for PyTorch
 and Triton. It computes squared-Euclidean Sinkhorn losses without materializing
-the full cost matrix. FlashSinkhorn 2 provides its multiscale, block-sparse method
-for large balanced 3-D point clouds. This backend (`backend="multiscale"`) returns
-forward costs or detached potentials. It does not support gradients or
-Hessian-vector products (HVPs).
+the full cost matrix.
+
+[FlashSinkhorn 2 (FS2)](https://arxiv.org/abs/2610.02395) was **accepted at ICLR 2027**.
+It introduces a multiscale, block-sparse solver for large balanced 3-D point clouds.
+The `multiscale` backend returns forward costs or detached potentials. It does
+not support gradients or Hessian-vector products (HVPs).
 
 Python package version **0.4.2** uses Hub API version `1`. Its FS2 solver continues
 coarse updates while the marginal error proxy is still decreasing, up to 65,536
@@ -41,4 +43,4 @@ The input tensors must be CUDA tensors and require PyTorch and Triton.
 
 - **GitHub repository:** https://github.com/ot-triton-lab/flash-sinkhorn
 - **FlashSinkhorn:** https://arxiv.org/abs/2602.03067 (dense streaming kernels, ICML 2026 Oral)
-- **FlashSinkhorn 2:** https://arxiv.org/abs/2610.02395 (multiscale method)
+- **FlashSinkhorn 2:** https://arxiv.org/abs/2610.02395 (multiscale method, ICLR 2027)

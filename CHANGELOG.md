@@ -4,6 +4,8 @@
 
 ### FlashSinkhorn 2
 
+[FlashSinkhorn 2 (FS2)](https://arxiv.org/abs/2610.02395) was accepted at **ICLR 2027**.
+
 - Continue coarse refinement while the marginal error proxy is decreasing, even if progress is
   below 1% per batch. Check every 64 updates. Stop after two consecutive checks at or below
   `tol / 2`, three consecutive comparisons without a decrease, or 65,536 extra updates.
