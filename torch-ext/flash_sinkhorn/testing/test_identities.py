@@ -14,6 +14,8 @@ from flash_sinkhorn import SamplesLoss
 
 from .test_unbalanced_reference import EPS, SETTINGS, _kwargs, _problem
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
 
 def _value_and_grads(loss, a, x, b, y):
     xr, yr = x.clone().requires_grad_(True), y.clone().requires_grad_(True)

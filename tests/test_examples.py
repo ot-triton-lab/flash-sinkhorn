@@ -1,6 +1,6 @@
 """GPU tests for the gallery: the plan-application helpers, and every example run end to end.
 
-They need a CUDA GPU and matplotlib. The file is outside the default test paths, so run it explicitly:
+They need a CUDA GPU and matplotlib. To run this file alone, use
     python -m pytest tests/test_examples.py
 """
 

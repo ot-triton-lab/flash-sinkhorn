@@ -72,6 +72,7 @@ def _plan(f, g):
 
 
 @pytest.mark.parametrize("name", list(SETTINGS))
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_reference_is_converged(name):
     """The dense plan meets the optimality conditions: a strict marginal equals its weights, a relaxed one equals the
     weights times exp(-potential / rho). The balanced fixture converges slowest (3e-6 after 20000 iterations)."""
@@ -86,6 +87,7 @@ def test_reference_is_converged(name):
 
 @pytest.mark.parametrize("backend", ["symmetric", "alternating"])
 @pytest.mark.parametrize("name", list(SETTINGS))
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_matches_dense_reference(backend, name):
     x, y, a, b = _problem()
     f_ref, g_ref, value_ref, grad_x_ref, P_ref = _reference(name)
@@ -114,6 +116,7 @@ def test_matches_dense_reference(backend, name):
 
 @pytest.mark.parametrize("backend", ["symmetric", "alternating"])
 @pytest.mark.parametrize("name", RELAXED)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_weight_gradients(backend, name):
     """d OT / d a and d OT / d b against the envelope derivative of the dense solution. normalize=False passes the
     probability weights through unchanged, so no normalization chain rule enters. Balanced weight gradients are the
@@ -137,6 +140,7 @@ def test_weight_gradients(backend, name):
 
 
 @pytest.mark.parametrize("name", RELAXED)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_hvp_x(name):
     """Double backward with respect to x against the dense implicit-function Hessian-vector product."""
     x, y, a, b = _problem()
@@ -153,6 +157,7 @@ def test_hvp_x(name):
 
 
 @pytest.mark.parametrize("name", list(SETTINGS))
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_half_cost_scaling(name):
     """Halving the cost, eps and the marginal penalties (reach / sqrt 2) halves the value, the gradient and the
     Hessian-vector product. The balanced Schur system contains eps * tau2, so double tau2 when halving eps to
@@ -189,6 +194,7 @@ def test_translation_ignores_zero_weights():
 
 
 @pytest.mark.parametrize("relaxed", ["source", "target"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_zero_weight_point_far_away(relaxed):
     """A zero-weight point far from the rest must not turn the semi-unbalanced cost or its gradient into nan: all
     the mass travels from 11 to 0 (or back), at cost 121."""
@@ -210,6 +216,7 @@ def test_zero_weight_point_far_away(relaxed):
 
 
 @pytest.mark.parametrize("fused", [True, False])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_early_stopping_waits_for_the_target_eps(fused):
     """A threshold must not end the epsilon-scaling descent before it reaches the target eps."""
     x, y, a, b = _problem()
@@ -221,6 +228,7 @@ def test_early_stopping_waits_for_the_target_eps(fused):
 
 @pytest.mark.parametrize("fused", [True, False])
 @pytest.mark.parametrize("name", ["reach_x only", "reach_y only"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_translated_potentials_meet_the_mass_condition(fused, name):
     """After the closed-form translation the relaxed side satisfies <w, exp(-pot / rho)> = 1, the mass of the strict
     side, for both the returned and the prelast potentials."""
@@ -234,6 +242,7 @@ def test_translated_potentials_meet_the_mass_condition(fused, name):
         assert abs(mass.item() - 1.0) < 1e-4
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_batched_potentials_follow_the_backend():
     """Batched potentials=True must run the requested backend: few iterations, where alternating and symmetric
     iterates still differ."""
@@ -247,6 +256,7 @@ def test_batched_potentials_follow_the_backend():
         assert torch.allclose(fb[i], f) and torch.allclose(gb[i], g)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_alternating_receives_the_stopping_rule(monkeypatch):
     """threshold and inner_iterations reach the alternating solver, on the cost and on the potentials path."""
     seen = []
@@ -290,6 +300,7 @@ def _gaussian_reference(name):
 
 
 @pytest.mark.parametrize("name", ["reach_x only", "reach_y only"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_semi_unbalanced_epsilon_scaling(name):
     """With one marginal relaxed, Sinkhorn converges slowly along a shift (f + c, g - c) of the potentials. The
     solvers remove that shift in closed form at every step, so an epsilon-scaling run lands near the converged
@@ -299,6 +310,7 @@ def test_semi_unbalanced_epsilon_scaling(name):
     assert abs(cost.item() - value_ref) <= 1e-2 * abs(value_ref)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_ott_convention_refuses_relaxed_marginals():
     """The OTT-convention branch of the alternating solver is balanced only and says so."""
     from flash_sinkhorn.sinkhorn_solvers import sinkhorn_flashstyle_alternating
