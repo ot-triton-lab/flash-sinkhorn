@@ -428,12 +428,22 @@ f, g, info = sinkhorn_newton(x, y, eps=0.05 ** 2, g_init=g, tol=1e-8)
 assert info.converged, info.reason
 ```
 
-Newton is local, so at small `eps` start it from Sinkhorn potentials. `tol` bounds the larger of the
-two marginal L1 errors, which a final pass recomputes over all pairs. Each accepted step must raise the
-dual value and lower the marginal error. If no step qualifies, the solver returns the last accepted
-potentials with `info.converged=False` and the reason. It stores two `n x m` FP64 plans when they take at
-most half of the free GPU memory and otherwise re-evaluates the plan in every inner iteration.
-The potentials carry no gradient.
+Use the same cost and epsilon in both calls. For `SamplesLoss(half_cost=True)`, pass
+`cost_scale=0.5`. Supply unbatched clouds and optional nonnegative weights `a, b`.
+Each side is normalized separately. Points of zero mass receive the c-transform from
+the opposite active support. The FP64 outputs are detached.
+
+Newton is local. At small `eps`, use a finite active `g_init` from Sinkhorn. By default
+five ordinary sweeps precede up to 60 accepted steps. Choose `preconditioner="topk"`
+(default, up to 40 entries per row) or `"jacobi"`. A trial must reduce marginal error and
+satisfy Armijo ascent within an FP64 rounding allowance. A tiny computed dual decrease
+can therefore pass. The returned `info.marginal_l1` is the larger of the two marginal
+L1 errors recomputed over all pairs. Check `info.converged` before using the potentials.
+
+On failure, `info.reason` reports `nonfinite starting point`, `step limit`,
+`no acceptable step` or `final check`. Rejected trials leave the current iterate unchanged.
+The solver stores up to two active FP64 plans if they fit in half the available CUDA memory.
+Otherwise it recomputes the plan in each inner iteration. Verification uses temporary tiles.
 
 ### Hessian-Vector Product (HVP)
 
