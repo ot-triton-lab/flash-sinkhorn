@@ -398,6 +398,26 @@ mean-zero subspace on active targets.
 - `cg_iters` counts all iterations within the original budget. `cg_fp64_iters`
   counts those spent on the optional retry. Residuals describe the final solve.
 
+### Newton Refinement
+
+`sinkhorn_newton` takes over when Sinkhorn sweeps slow down at small `eps`. It works in FP64 on
+all pairs of balanced problems and returns FP64 potentials in the `SamplesLoss` convention.
+
+```python
+from flash_sinkhorn import SamplesLoss, sinkhorn_newton
+
+f, g = SamplesLoss(blur=0.05, potentials=True)(x, y)
+f, g, info = sinkhorn_newton(x, y, eps=0.05 ** 2, g_init=g, tol=1e-8)
+assert info.converged, info.reason
+```
+
+Newton is local, so at small `eps` start it from Sinkhorn potentials. `tol` bounds the larger of the
+two marginal L1 errors, which a final pass recomputes over all pairs. Each accepted step must raise the
+dual value and lower the marginal error. If no step qualifies, the solver returns the last accepted
+potentials with `info.converged=False` and the reason. It stores two `n x m` FP64 plans when they take at
+most half of the free GPU memory and otherwise re-evaluates the plan in every inner iteration.
+The potentials carry no gradient.
+
 ### Hessian-Vector Product (HVP)
 
 ```python

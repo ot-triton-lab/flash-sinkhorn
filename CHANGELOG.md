@@ -6,6 +6,8 @@
   `SamplesLoss`): a Chebyshev polynomial of the target overlaps from the largest plan entries
   of each row, solved in FP64. `implicit_grad_x` and `implicit_grad_x_from_potentials` accept it
   too.
+- Add `sinkhorn_newton`, a damped Newton refinement of balanced potentials in FP64 over all
+  pairs, with the same preconditioner.
 - Add `shift_mode="mass"` (`hvp_shift_mode`), which weights the Schur damping by the target
   masses. The default `"raw"` is unchanged.
 
