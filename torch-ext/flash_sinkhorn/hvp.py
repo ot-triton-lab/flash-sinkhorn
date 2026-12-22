@@ -372,28 +372,42 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
             # Keep the tolerance relative to the original user-provided start.
             options.update(x0=candidate / scale, rtol=0., atol=tolerance / norm)
     normalized_rhs = projected_rhs / scale
-    if norm == 0.:
-        u = torch.zeros_like(rhs)
-        cg_info = CGInfo(True, 0, 0., init_norm)
-    elif backend in ("batched", "compiled", "dense") and mode == "none" and not cg_stabilise_every:
-        u, cg_info = device_cg(linear_op, normalized_rhs, compile_steps=backend == "compiled", **options)
-    else:
-        u, cg_info = conjugate_gradient(
+
+    def solve(**options):
+        if norm == 0.:
+            return torch.zeros_like(rhs), CGInfo(True, 0, 0., init_norm)
+        if backend in ("batched", "compiled", "dense") and mode == "none" and not cg_stabilise_every:
+            return device_cg(linear_op, normalized_rhs, compile_steps=backend == "compiled", **options)
+        return conjugate_gradient(
             linear_op, normalized_rhs, preconditioner=None if mode == "none" else precondition,
             stabilise_every=cg_stabilise_every, **options,
         )
-    z2 = project(u) * scale
-    # Recompute in original units, after rescaling the returned solution.
-    # Keep the discarded component visible without asking CG to reduce it.
-    error = rhs - schur(z2)
-    if is_balanced:
+
+    def check(u):
+        # Recompute in original units, after rescaling the returned solution.
+        # Keep the discarded component visible without asking CG to reduce it.
+        z2 = project(u) * scale
+        error = rhs - schur(z2)
+        if not is_balanced:
+            residual = float(error.norm())
+            return z2, error, residual, residual, 0., norm
         projected_error = project(error)
-        residual, solved_residual, discarded, full_norm = torch.stack((
+        return z2, projected_error, *torch.stack((
             error.norm(), projected_error.norm(), (error - projected_error).norm(), rhs.norm(),
         )).tolist()
-    else:
-        residual = solved_residual = float(error.norm())
-        discarded, full_norm = 0., norm
+
+    u, cg_info = solve(**options)
+    z2, projected_error, residual, solved_residual, discarded, full_norm = check(u)
+    if (mode != "auto" and cg_info.cg_converged and solved_residual > tolerance > 0
+            and cg_info.cg_iters < max_cg_iter):
+        # CG met the tolerance on the normalized system, but rounding put the
+        # residual in original units just above it. Continue from the solution
+        # toward half the tolerance, within the same iteration budget.
+        resumed, more = solve(x0=u, max_iter=max_cg_iter - cg_info.cg_iters, rtol=0., atol=0.5 * tolerance / norm)
+        checked = check(resumed)
+        cg_info = replace(more, cg_iters=cg_info.cg_iters + more.cg_iters)
+        if checked[3] < solved_residual:
+            z2, projected_error, residual, solved_residual, discarded, full_norm = checked
     relative = residual / full_norm if full_norm else (0. if residual == 0 else math.inf)
 
     confirmed = (not cg_info.breakdown and math.isfinite(residual) and math.isfinite(tolerance)
