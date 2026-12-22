@@ -15,8 +15,11 @@ def _cache_key_bucket(size: int, bucket: int = 32) -> int:
     Follows FlashAttention's seqlen // 32 pattern (Dao et al.).
     Groups nearby sizes to limit recompilations while still
     differentiating small vs large problems.
+
+    Size 1 gets its own bucket. Triton compiles integer arguments equal to 1 as
+    constants, which can remove a reduction loop and lower the shared memory use.
     """
-    return size // bucket
+    return -1 if size == 1 else size // bucket
 
 
 def dampening(eps: float, rho: Optional[float]) -> float:

@@ -174,7 +174,7 @@ def _mat5_prune_configs(configs, named_args, **kwargs):
 # Create autotuned version of mat5 kernel with config pruning
 _mat5_axis1_kernel_autotune = triton.autotune(
     configs=_apply_mat_autotune_configs(),
-    key=["CACHE_KEY_N", "CACHE_KEY_M", "D"],
+    key=["CACHE_KEY_N", "CACHE_KEY_M", "D", "USE_EXP2", "ALLOW_TF32"],
     prune_configs_by={"early_config_prune": _mat5_prune_configs},
 )(_mat5_axis1_kernel)
 
