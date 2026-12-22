@@ -316,11 +316,21 @@ def _implicit_from_plan(plan, grad_f, grad_g, dtype, tau2, topk, mass, max_cg_it
     if not ((torch.isfinite(r) & (r > 0)).all() & (torch.isfinite(c) & (c > 0)).all()):
         raise ValueError("Implicit gradients require finite positive marginals. Remove zero-weight points.")
     w = c if mass or tau2 == 0 else torch.ones_like(c)
-    # Form conditional probabilities before multiplying by the upstream data.
-    h = grad_g.clone()
+    # Write each conditional row as a unit vector plus a zero-sum correction.
+    # Cancel the unit vectors against grad_g before adding small off-pivot terms.
+    # Accumulate repeated pivots before combining them with grad_g. A pair
+    # of large, opposite contributions must not erase a small target input.
+    pivots = torch.zeros_like(grad_g)
+    correction = torch.zeros_like(grad_g)
     for i, _, tile in plan.tiles():
-        h.sub_((tile / r[i, None]).T @ grad_f[i])
-    h.mul_(eps)
+        pivot = tile.argmax(1, keepdim=True)
+        pivots.index_add_(0, pivot[:, 0], grad_f[i])
+        flow = (tile / r[i, None]).mul_(grad_f[i, None])
+        flow.scatter_(1, pivot, 0.)
+        flow.scatter_(1, pivot, -flow.sum(1, keepdim=True))
+        correction.add_(flow.sum(0))
+        del flow, tile
+    h = (grad_g - pivots).sub_(correction).mul_(eps)
     # FP32 upstream values can miss the common total. Remove it along the constant mode.
     h = h - w * (h.sum() / w.sum())
     lambda_g, info, pre = solve_target(plan, r, c, w, eps * tau2, h, k=topk, max_iter=max_cg_iter,

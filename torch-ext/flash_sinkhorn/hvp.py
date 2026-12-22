@@ -34,8 +34,8 @@ _AUTO_FP32_STEPS = 64
 class HvpInfo:
     """CG diagnostics in the coordinates of the final solve.
 
-    Mass shifts and unshifted Top-k divide the equation residual by the
-    square roots of the realized target masses. For balanced problems,
+    With a mass shift or without a shift, Top-k divides the equation residual
+    by the square roots of the realized target masses. For balanced problems,
     cg_initial_residual is the projected starting norm. cg_residual and
     cg_relative_residual describe the full equation. With multiple active
     targets, Top-k checks the full residual against cg_tolerance. Other
@@ -257,9 +257,10 @@ def hvp_x_sqeuclid_from_potentials(
     shift_mode : str
         "raw" adds eps * tau2 * I to the target Schur complement, "mass" adds
         eps * tau2 * diag(P.T 1). A raw shift perturbs small targets more.
-        Mass shifts and Top-k require balanced transport and finite active
-        masses of at least max(1e-12, eps * 1e-10). With either mass shifts
-        or unshifted Top-k, CG uses inverse-square-root mass scaling.
+        "mass" requires preconditioner="topk" (topk=1 gives Jacobi scaling).
+        Top-k requires balanced transport and finite active masses of at
+        least max(1e-12, eps * 1e-10). With a mass shift or without a shift
+        its CG uses inverse-square-root mass scaling.
         cg_x0 is always supplied in physical target potential units.
     topk : int
         Entries kept per plan row for preconditioner="topk".
@@ -282,8 +283,10 @@ def hvp_x_sqeuclid_from_potentials(
         raise ValueError("Use auto, none, jacobi, neumann or topk with nonnegative precond_terms.")
     if shift_mode not in ("raw", "mass"):
         raise ValueError("shift_mode must be raw or mass.")
-    if (mode == "topk" or shift_mode == "mass") and not (rho_x is None and rho_y is None):
-        raise ValueError("Top-k preconditioning and mass-weighted shifts require balanced transport.")
+    if shift_mode == "mass" and mode != "topk":
+        raise ValueError('shift_mode="mass" requires preconditioner="topk". Use topk=1 for Jacobi scaling.')
+    if mode == "topk" and not (rho_x is None and rho_y is None):
+        raise ValueError("Top-k preconditioning requires balanced transport.")
     if mode == "topk":
         validate_iterations(topk, "topk")
     if mode == "auto" and (backend != "streaming" or rho_x is not None or rho_y is not None or tau2 == 0):
@@ -326,7 +329,7 @@ def hvp_x_sqeuclid_from_potentials(
 def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol, cg_atol,
                    lambda_indef=1., return_components=False, cg_stabilise_every=0,
                    mode="none", precond_terms=3, cg_x0=None, previous_step=None,
-                   mass_shift=False, topk=40, previous_root=None):
+                   mass_shift=False, topk=40):
     x, y = plan.x, plan.y
     eps_f, cost_scale = plan.eps, plan.cost_scale
     if A.shape != x.shape or A.device != x.device:
@@ -340,19 +343,19 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     floor = max(1e-12, eps_f * 1e-10)
     diag_x = a_hat.clamp_min(floor) * (1. if rho_x is None else 1. + eps_f / rho_x)
     denom = b_hat.clamp_min(floor) * (1. if rho_y is None else 1. + eps_f / rho_y)
-    if mode == "topk" or mass_shift:
+    if mode == "topk":
         bad_x = plan.active_x & (~torch.isfinite(a_hat) | (a_hat < floor))
         bad_y = plan.active_y & (~torch.isfinite(b_hat) | (b_hat < floor))
         if bool(bad_x.any() | bad_y.any() | ~plan.active_x.any() | ~plan.active_y.any()):
             raise ValueError(
-                "Top-k and mass shifts require nonempty support and finite positive mass "
+                "Top-k requires nonempty support and finite positive mass "
                 f"of at least {floor:g} at every active point."
             )
-    # Solve for u = root * z, where the mass-weighted shift is a multiple of I
-    # and the constant mode becomes root. Without a shift both systems agree
-    # and Top-k uses the masses as weights. None keeps the original variables.
+    # Top-k can solve for u = root * z, where the mass-weighted shift is a
+    # multiple of I and the constant mode becomes root. Without a shift both
+    # systems agree. None keeps the original variables.
     root = None
-    if mass_shift or (mode == "topk" and tau2 == 0):
+    if mode == "topk" and (mass_shift or tau2 == 0):
         root = torch.where(plan.active_y, denom.sqrt(), 1.)
     if is_balanced:
         denom = denom + eps_f * tau2 * (denom if mass_shift else 1.)
@@ -364,21 +367,52 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     vec1 = (x * A).sum(1)
     Py = plan.apply(y, 1)
     x1 = (2 * cost_scale) * (a_hat * vec1 - (A * Py).sum(1))
-    PT_A = plan.apply(A, 0)
-    x2 = (2 * cost_scale) * (plan.apply(vec1, 0) - (y * PT_A).sum(1))
     y1 = x1 / diag_x
-    rhs = x2 - plan.apply(y1, 0)
+    if mode == "topk":
+        # The source part of dC is constant on each row and cancels.
+        # Center A_i @ y_j at the dominant edge before subtracting the mean.
+        rhs = torch.zeros_like(b_hat)
+        # Remove common feature offsets before the dot product too.
+        inactive = ~plan.active_y[:, None]
+        origin = y.masked_fill(inactive, torch.inf).amin(0).clamp_min_(0.)
+        origin += y.masked_fill(inactive, -torch.inf).amax(0).clamp_max_(0.)
+        centered_y = y - origin
+        for i, _, tile in plan.tiles():
+            flux = A[i] @ centered_y.T
+            pivot = tile.argmax(1, keepdim=True)
+            flux.sub_(flux.gather(1, pivot)).mul_(tile)
+            flux.addcmul_(tile, (-flux.sum(1) / diag_x[i])[:, None])
+            rhs.add_(flux.sum(0), alpha=-2 * cost_scale)
+            del flux, tile
+    else:
+        PT_A = plan.apply(A, 0)
+        x2 = (2 * cost_scale) * (plan.apply(vec1, 0) - (y * PT_A).sum(1))
+        rhs = x2 - plan.apply(y1, 0)
 
-    def schur(v):
-        return denom * v - plan.coupling(v, diag_x)
+    def schur(v, exact=mode == "topk", *, physical_start=None):
+        if root is not None:
+            v = v / root
+        if exact:
+            # Sum centered edge fluxes and keep the shift separate, which avoids
+            # subtracting nearly equal terms. CG uses the faster product below.
+            out = (eps_f * tau2) * v
+            if mass_shift:
+                out.mul_(b_hat)
+            # Row differences are gauge invariant. At a warm start, use the
+            # supplied differences before mass scaling can split equal entries.
+            if physical_start is not None:
+                v = physical_start.masked_fill(~plan.active_y, 0.)
+            for _, flux in plan.row_flux(v, diag_x):
+                out.add_(flux.sum(0))
+                del flux
+        else:
+            out = denom * v - plan.coupling(v, diag_x)
+        return out if root is None else out / root
 
     if root is not None:
-        original, gauge = schur, root * plan.active_y
+        gauge = root * plan.active_y
         gauge = gauge / gauge.norm()
         rhs = rhs / root
-
-        def schur(v):
-            return original(v / root) / root
 
     # In normalized coordinates the balanced constant mode is sqrt(w).
     # Project out roundoff in this mode, including the nullspace at tau2=0.
@@ -394,8 +428,8 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
         active_v = torch.where(plan.active_y, v, 0.)
         return active_v - plan.active_y * (active_v.sum() / active_count)
 
-    def linear_op(v):
-        return project(schur(project(v)))
+    def linear_op(v, exact=False):
+        return project(schur(project(v), exact))
 
     if mode == "auto" and (max_cg_iter <= 32 or not TiledFP64Plan.within_auto_budget(len(x), len(y))):
         mode = "none"
@@ -403,13 +437,9 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     if mode in ("auto", "schur"):
         # Invert the true Schur diagonal on the mean-zero subspace.
         # The damping is a lower bound on the balanced diagonal.
-        diagonal = plan.schur_diagonal(diag_x, denom)
-        if root is not None:
-            diagonal = diagonal / root.square()
-        inv = diagonal.clamp_min(eps_f * tau2).reciprocal().masked_fill(~plan.active_y, 0.)
-        mode_vector = 1. if root is None else gauge
-        weights = inv * mode_vector
-        weights = weights / (weights * mode_vector).sum().clamp_min(torch.finfo(inv.dtype).tiny)
+        diagonal = plan.schur_diagonal(diag_x, denom).clamp_min(eps_f * tau2)
+        inv = diagonal.reciprocal().masked_fill(~plan.active_y, 0.)
+        weights = inv / inv.sum().clamp_min(torch.finfo(inv.dtype).tiny)
     if mode == "topk":
         # One setup serves every direction at a fixed plan, shift and width.
         key = (float(tau2), bool(mass_shift), topk)
@@ -424,27 +454,46 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
             return sparse(v)
         if mode in ("auto", "schur"):
             t = v * inv
-            return t - weights * (t * mode_vector).sum()
+            return t - weights * t.sum()
         # PCG on S with M^-1 = sum_k (D^-1 K)^k D^-1, K=P.T diag_x^-1 P.
         # Each term is symmetric. Jacobi is just the zeroth term.
-        diagonal_part = denom if root is None else denom / root.square()
-        term = project(v) / diagonal_part
+        term = project(v) / denom
         result = term
         if mode == "neumann":
             for _ in range(precond_terms):
-                term = (plan.coupling(term, diag_x) if root is None
-                        else plan.coupling(term / root, diag_x) / root) / diagonal_part
+                term = plan.coupling(term, diag_x) / denom
                 result = result + term
         return project(result)
 
     # Apply the same projection to the solve, warm start and convergence
     # test. With one active target the subspace is exactly zero-dimensional.
+    def residual_norm(v):
+        if mode != "topk":
+            return v.norm()
+        # Keep ordinary norms unchanged and protect small and large squares.
+        peak = v.abs().amax()
+        limits = torch.finfo(v.dtype)
+        extreme = (peak < limits.tiny ** .25) | (peak > limits.max ** .25)
+        unit = torch.where(extreme & (peak > 0) & torch.isfinite(peak), peak, 1.)
+        return (v / unit).norm() * unit
+
     projected_rhs = project(rhs)
-    rhs_norm = projected_rhs.norm()
+    rhs_norm = residual_norm(projected_rhs)
     norm = float(rhs_norm)
     scale = torch.where(rhs_norm > 0, rhs_norm, 1.)
-    initial = None if cg_x0 is None else project(cg_x0.to(x.dtype) * (1. if root is None else root))
-    init_norm = norm if initial is None else float(project(rhs - schur(initial)).norm())
+    initial = initial_error = None
+    if cg_x0 is not None:
+        guess = cg_x0.to(x.dtype)
+        if root is not None:
+            # Remove a common offset before mass scaling only if subtraction
+            # is exact on the active range. Preserve signed, centered starts.
+            pivot = guess.gather(0, plan.active_y.int().argmax().view(1))
+            delta = guess - pivot
+            radius = delta.abs().masked_fill(~plan.active_y, 0.).amax()
+            guess = torch.where(radius <= .5 * pivot.abs(), delta, guess)
+        initial = project(guess if root is None else guess * root)
+        initial_error = project(rhs - schur(initial, physical_start=guess))
+    init_norm = norm if initial is None else float(residual_norm(initial_error))
     tolerance = max(cg_atol * norm, cg_rtol * init_norm)
     budget = min(_AUTO_FP32_STEPS, max_cg_iter // 2) if mode == "auto" else max_cg_iter
     x0 = None if initial is None else initial / scale
@@ -454,46 +503,72 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
         # Keep the FP32 iterate only when it improves the starting residual
         # and the change in residual is smaller than the FP32 residual itself.
         candidate, prior_error = previous_step
-        candidate = candidate.to(x.dtype)
-        if previous_root is not None:
-            # u = D^(1/2) z, but a residual scales by D^(-1/2).
-            ratio = root / previous_root.to(x.dtype)
-            candidate = candidate * ratio
-            prior_error = project(prior_error.to(x.dtype) / ratio)
-        candidate = project(candidate)
+        candidate = project(candidate.to(x.dtype))
         checked = project(rhs - schur(candidate))
         if bool((checked.norm() < init_norm) & ((checked - prior_error).norm() < prior_error.norm())):
             # Keep the tolerance relative to the original user-provided start.
             options.update(x0=candidate / scale, rtol=0., atol=tolerance / norm)
+    # For a Top-k warm start solve for a correction. This uses the centered
+    # initial residual in CG and avoids subtracting the large start again.
+    correction = mode == "topk" and initial is not None and norm > 0
+    if correction:
+        projected_rhs = initial_error
+        scale = init_norm or 1.
+        options.update(x0=None, rtol=0., atol=tolerance / scale)
     normalized_rhs = projected_rhs / scale
-    if norm == 0.:
-        u = torch.zeros_like(rhs)
-        cg_info = CGInfo(True, 0, 0., init_norm)
-    elif backend in ("batched", "compiled", "dense") and mode == "none" and not cg_stabilise_every:
-        u, cg_info = device_cg(linear_op, normalized_rhs, compile_steps=backend == "compiled", **options)
-    else:
-        u, cg_info = conjugate_gradient(
-            linear_op, normalized_rhs, preconditioner=None if mode == "none" else precondition,
-            stabilise_every=cg_stabilise_every, check_preconditioner=mode == "topk", **options,
-        )
-    z2 = project(u) * scale
-    # Recompute in original units, after rescaling the returned solution.
-    # Keep the discarded component visible without asking CG to reduce it.
-    error = rhs - schur(z2)
-    if is_balanced:
-        projected_error = project(error)
-        residual, solved_residual, discarded, full_norm = torch.stack((
-            error.norm(), projected_error.norm(), (error - projected_error).norm(), rhs.norm(),
-        )).tolist()
-    else:
-        residual = solved_residual = float(error.norm())
-        discarded, full_norm = 0., norm
-    relative = residual / full_norm if full_norm else (0. if residual == 0 else math.inf)
-
     # FP32 leaves rounding along the constant mode that no iteration removes,
     # so only the FP64 path is held to the full residual.
-    require_full = mode == "topk" and int(active_count) > 1
-    checked_residual = residual if require_full else solved_residual
+    active = int(active_count) if mode == "topk" else 0
+    require_full = mode == "topk" and active > 1
+    # Use the shift as a lower bound to estimate when the subtraction in the
+    # faster product cannot resolve the tolerance, as in the potential adjoint.
+    weight = b_hat if root is None else b_hat / root.square()
+    exact_cg = mode == "topk" and not (active > 2 and max_cg_iter > 1 and cg_rtol * eps_f * tau2
+                                       > torch.finfo(rhs.dtype).eps * float(weight.amax()))
+
+    def solve(exact, **options):
+        if norm == 0.:
+            return torch.zeros_like(rhs), CGInfo(True, 0, 0., init_norm)
+        if backend in ("batched", "compiled", "dense") and mode == "none" and not cg_stabilise_every:
+            return device_cg(linear_op, normalized_rhs, compile_steps=backend == "compiled", **options)
+        return conjugate_gradient(
+            lambda v: linear_op(v, exact), normalized_rhs, preconditioner=None if mode == "none" else precondition,
+            stabilise_every=cg_stabilise_every, check_preconditioner=mode == "topk", **options,
+        )
+
+    def check(u):
+        # Recompute in original units, after rescaling the returned solution.
+        # Keep the discarded component visible without asking CG to reduce it.
+        z2 = project(u) * scale
+        if correction:
+            z2 = z2 + initial
+        error = rhs - schur(z2)
+        if not is_balanced:
+            residual = float(residual_norm(error))
+            return z2, error, residual, residual, 0., norm, residual
+        projected_error = project(error)
+        residual, solved, discarded, full_norm = torch.stack((
+            residual_norm(error), residual_norm(projected_error),
+            residual_norm(error - projected_error), residual_norm(rhs),
+        )).tolist()
+        return z2, projected_error, residual, solved, discarded, full_norm, residual if require_full else solved
+
+    u, cg_info = solve(exact_cg, **options)
+    z2, projected_error, residual, solved_residual, discarded, full_norm, checked_residual = check(u)
+    resumable = cg_info.cg_converged or (mode == "topk" and not exact_cg and math.isfinite(checked_residual))
+    if (norm > 0 and mode != "auto" and resumable and checked_residual > tolerance > 0
+            and cg_info.cg_iters < max_cg_iter):
+        # CG met the tolerance on the normalized system, but rounding put the
+        # residual in original units above it. Continue from the solution
+        # toward half the tolerance, within the same iteration budget.
+        resumed, more = solve(mode == "topk", x0=u, max_iter=max_cg_iter - cg_info.cg_iters, rtol=0.,
+                              atol=0.5 * tolerance / (scale if correction else norm))
+        checked = check(resumed)
+        cg_info = replace(more, cg_iters=cg_info.cg_iters + more.cg_iters)
+        if checked[-1] < checked_residual:
+            z2, projected_error, residual, solved_residual, discarded, full_norm, checked_residual = checked
+    relative = residual / full_norm if full_norm else (0. if residual == 0 else math.inf)
+
     confirmed = (not cg_info.breakdown and math.isfinite(residual) and math.isfinite(tolerance)
                  and checked_residual <= tolerance)
     if mode == "auto" and not confirmed:
@@ -506,8 +581,8 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
                 TiledFP64Plan(plan), A, backend=backend, rho_x=rho_x, rho_y=rho_y, tau2=tau2,
                 max_cg_iter=max_cg_iter - cg_info.cg_iters, cg_atol=cg_atol, cg_rtol=cg_rtol,
                 lambda_indef=lambda_indef, return_components=return_components,
-                cg_stabilise_every=cg_stabilise_every, mode="schur", cg_x0=cg_x0, mass_shift=mass_shift,
-                previous_step=None if cg_info.breakdown else (z2, projected_error), previous_root=root,
+                cg_stabilise_every=cg_stabilise_every, mode="schur", cg_x0=cg_x0,
+                previous_step=None if cg_info.breakdown else (z2, projected_error),
             )
         info = replace(refined, cg_iters=cg_info.cg_iters + refined.cg_iters,
                        cg_fp64_iters=refined.cg_iters)
@@ -745,6 +820,8 @@ def inverse_hvp_x_sqeuclid_from_potentials(
     shared = None
     if use_preconditioner and str(preconditioner).lower() == "topk":
         shared = FP64Plan(x.detach(), y.detach(), f_hat.detach(), g_hat.detach(), eps=eps, cost_scale=cost_scale)
+    elif shift_mode == "mass":
+        raise ValueError('shift_mode="mass" requires preconditioner="topk" and use_preconditioner=True.')
 
     def hvp_matvec(v_flat: torch.Tensor) -> torch.Tensor:
         """Compute H @ v using our HVP function."""

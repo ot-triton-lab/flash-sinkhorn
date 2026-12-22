@@ -234,21 +234,6 @@ def test_preconditioner_reduces_iterations():
     assert counts[20].cg_iters < counts[1].cg_iters
 
 
-@pytest.mark.parametrize("mode", ["none", "jacobi", "neumann"])
-@pytest.mark.parametrize("tau2", [1e-2, 1e-1])
-def test_mass_shift_with_existing_preconditioners(mode, tau2):
-    eps = .5
-    x, y, f, g, v, P = problem(eps=eps)
-    ref = dense_hvp(x, y, P, v, eps, 1., eps * tau2 * P.sum(0))
-    out, info = hvp_x_sqeuclid_from_potentials(
-        *(t.float() for t in (x, y, f, g, v)), eps=eps, tau2=tau2, shift_mode="mass", preconditioner=mode,
-        cg_backend="dense", cg_rtol=5e-6)
-    assert info.cg_converged
-    torch.testing.assert_close(out.double(), ref, rtol=2e-4, atol=2e-5)
-    raw = dense_hvp(x, y, P, v, eps, 1., eps * tau2 * torch.ones_like(g))
-    assert (raw - ref).norm() > 1e-2 * ref.norm()
-
-
 def test_zero_weights_and_constant_mode():
     x, y, f, g, v, P = problem()
     ref, _ = hvp_x_sqeuclid_from_potentials(x, y, f, g, v, eps=.3, preconditioner="topk", topk=4, cg_rtol=1e-12)
@@ -280,7 +265,8 @@ def test_setup_is_reused(monkeypatch):
 
 def test_rejected_options():
     x, y, f, g, v, _ = problem()
-    for bad in (dict(shift_mode="other"), dict(preconditioner="topk", rho_x=1.), dict(shift_mode="mass", rho_y=1.),
+    for bad in (dict(shift_mode="other"), dict(preconditioner="topk", rho_x=1.), dict(shift_mode="mass"),
+                dict(shift_mode="mass", preconditioner="jacobi"),
                 dict(preconditioner="topk", topk=0), dict(preconditioner="topk", cg_backend="compiled")):
         with pytest.raises(ValueError):
             hvp_x_sqeuclid_from_potentials(x, y, f, g, v, eps=.3, **bad)
@@ -288,6 +274,8 @@ def test_rejected_options():
         hvp_x_sqeuclid_from_potentials(x, y, f - 1e4, g, v, eps=.3, preconditioner="topk")
     with pytest.raises(ValueError):
         SamplesLoss(hvp_shift_mode="other")
+    with pytest.raises(ValueError, match="topk"):
+        SamplesLoss(hvp_shift_mode="mass")
 
 
 @gpu
@@ -297,7 +285,7 @@ def test_double_backward_and_inverse():
     x.requires_grad_()
     out = {}
     for mode in ("auto", "topk"):
-        loss = SamplesLoss(eps_list=[.5] * 200, hvp_preconditioner=mode, hvp_shift_mode="mass", autotune=False)
+        loss = SamplesLoss(eps_list=[.5] * 200, hvp_preconditioner=mode, autotune=False)
         grad, = torch.autograd.grad(loss(x, y), x, create_graph=True)
         out[mode], = torch.autograd.grad((grad * v).sum(), x)
     torch.testing.assert_close(out["topk"], out["auto"], rtol=1e-3, atol=1e-6)
@@ -308,6 +296,8 @@ def test_double_backward_and_inverse():
     _, info = inverse_hvp_x_sqeuclid_from_potentials(x.detach(), y, f, g, gr, eps=.5, preconditioner="topk",
                                                      max_outer_iter=3, autotune=False)
     assert "unconfirmed" not in info.diagnostic_msg
+    with pytest.raises(ValueError, match="topk"):  # even when the outer solve has nothing to do
+        inverse_hvp_x_sqeuclid_from_potentials(x.detach(), y, f, g, 0 * gr, eps=.5, shift_mode="mass")
 
 
 def test_tiny_active_masses_are_rejected():
@@ -315,24 +305,6 @@ def test_tiny_active_masses_are_rejected():
     x = torch.tensor([[0.], [1.]], dtype=torch.float64)
     r = x.new_tensor([1 - 1e-11, 1e-11])
     v = x.new_tensor([[0.], [1e11]])
-    for mode in ("none", "auto", "topk"):
-        with pytest.raises(ValueError, match="positive mass"):
-            hvp_x_sqeuclid_from_potentials(x, x[:1], r.log() + x[:, 0].square(), x.new_zeros(1), v, eps=1.,
-                                           cg_backend="dense", shift_mode="mass", preconditioner=mode)
-
-
-def test_mass_retry_keeps_the_fp32_iterate():
-    """The FP64 plan has other column sums, so the iterate must change coordinates."""
-    from flash_sinkhorn.kernels._schur import TransportPlan
-
-    gen = torch.Generator().manual_seed(4)
-    x = (torch.arange(20, dtype=torch.float64) - 9.5)[:, None]
-    y = x + .1 * x.sin()
-    a = torch.rand(20, dtype=torch.float64, generator=gen) + .1
-    g = x[:, 0].sin()
-    f = (a / a.sum()).log() - torch.logsumexp(g - (x - y.T).square(), 1)
-    v = torch.randn(20, 1, dtype=torch.float32, generator=gen)
-    plan = TransportPlan(x, y, f, g, eps=1., dense=True)
-    _, info = hvp_module._hvp_from_plan(plan, v, backend="streaming", mode="auto", mass_shift=True, rho_x=None,
-                                        rho_y=None, tau2=1e-5, max_cg_iter=34, cg_atol=0., cg_rtol=1e-8)
-    assert info.cg_converged and info.cg_fp64_iters > 0
+    with pytest.raises(ValueError, match="positive mass"):
+        hvp_x_sqeuclid_from_potentials(x, x[:1], r.log() + x[:, 0].square(), x.new_zeros(1), v, eps=1.,
+                                       cg_backend="dense", shift_mode="mass", preconditioner="topk")

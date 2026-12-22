@@ -1,4 +1,6 @@
 """Small exact cases for the coordinate Hessian and the potential adjoint."""
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -480,3 +482,37 @@ def test_fp64_retry_rechecks_iterate_and_keeps_original_tolerance(consistent):
     # residual must force a fresh solve from zero, which takes one step.
     assert info.cg_iters == (0 if consistent else 1)
     assert info.cg_relative_residual == pytest.approx(.5 if consistent else 0., abs=1e-6)
+
+
+@pytest.mark.parametrize("breakdown", ["", "nonpositive curvature"])
+@pytest.mark.parametrize("missed", [1.01, 1.5])
+def test_rounding_above_the_tolerance_resumes_cg(monkeypatch, missed, breakdown):
+    """CG can meet the tolerance on the normalized system and miss it by rounding in original units."""
+    import flash_sinkhorn.hvp as hvp
+    gen = torch.Generator().manual_seed(0)
+    x, y, v = (torch.randn(24, 3, generator=gen) for _ in range(3))
+    potential = torch.full((24,), -0.5)
+    plan = hvp.TransportPlan(x, y, potential, potential, eps=0.5, dense=True)
+    options = dict(backend="streaming", rho_x=None, rho_y=1.0, tau2=0., cg_rtol=1e-5, cg_atol=1e-5, mode="none")
+    expected, _ = hvp._hvp_from_plan(plan, v, max_cg_iter=100, **options)
+    calls = []
+
+    def rounded(matvec, b, **kwargs):
+        u, info = conjugate_gradient(matvec, b, **kwargs)
+        if not calls:  # leave a residual just above the tolerance, still reported as converged
+            error = torch.ones_like(b)
+            u = conjugate_gradient(matvec, b, max_iter=100, rtol=0., atol=1e-7)[0]
+            u = u + error * (missed * 1e-5 / matvec(error).norm())
+        else:
+            info = replace(info, cg_converged=info.cg_converged and not breakdown, breakdown=breakdown)
+        calls.append((kwargs, u, info))
+        return u, info
+
+    monkeypatch.setattr(hvp, "conjugate_gradient", rounded)
+    out, info = hvp._hvp_from_plan(plan, v, max_cg_iter=100, **options)
+    (_, start, first), (resumed, _, second) = calls
+    assert resumed["x0"] is start and resumed["max_iter"] == 100 - first.cg_iters
+    assert info.cg_iters == first.cg_iters + second.cg_iters
+    assert info.cg_projected_residual <= info.cg_tolerance
+    assert info.cg_converged is (not breakdown) and info.diagnostic_msg == breakdown
+    torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-5)

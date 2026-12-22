@@ -218,7 +218,7 @@ They cannot enable double backward on FS2.
 | `hvp_cg_rtol` | `float` | `1e-6` | Relative tolerance for CG. |
 | `hvp_cg_atol` | `float` | `1e-6` | Absolute tolerance on the normalized Schur system after projection, when applicable. |
 | `hvp_preconditioner` | `str` | `"auto"` | Automatic FP64 retry for difficult balanced solves. Choose `"none"`, `"jacobi"` or `"neumann"` for FP32 only, or `"topk"` for a sparse Chebyshev preconditioner in FP64 (see below). |
-| `hvp_shift_mode` | `str` | `"raw"` | For balanced OT, `"raw"` adds `eps * hvp_tau2` to the target Schur diagonal. `"mass"` multiplies this shift by each realized target mass and requires balanced OT. Relaxed problems ignore the raw shift. |
+| `hvp_shift_mode` | `str` | `"raw"` | For balanced OT, `"raw"` adds `eps * hvp_tau2` to the target Schur diagonal. `"mass"` multiplies this shift by each realized target mass and requires `hvp_preconditioner="topk"`, with `hvp_topk=1` for Jacobi scaling. Relaxed problems ignore the raw shift. |
 | `hvp_topk` | `int` | `40` | Entries kept per plan row by `hvp_preconditioner="topk"`. |
 
 With `"auto"`, the FP64 retry is available for balanced streaming HVPs with positive
@@ -243,13 +243,14 @@ it, set `hvp_preconditioner="none"` or `hvp_use_preconditioner=False`.
 `"topk"` approximates off-diagonal overlaps from up to `hvp_topk` entries per row.
 It uses the full diagonal with the chosen shift, or a preconditioner-only shift of
 `1e-5` at zero system shift. All products and residuals use the full plan.
-Both `"topk"` and mass shifts require balanced OT and finite active masses of at
-least `max(1e-12, eps * 1e-10)`. Zero weights use inactive sites.
+`"topk"` requires balanced OT and finite active masses of at least
+`max(1e-12, eps * 1e-10)`. Zero weights use inactive sites.
 
 Top-k runs the Schur solve in FP64. The low-level HVP and components are FP64
 for FP64 directions and FP32 otherwise. Streaming caches the plan if it uses at
 most half the estimated free CUDA memory and can retry without the cache after
-an allocation failure. Dense always materializes the plan. In the Top-k HVP
+an allocation failure. The retry starts over with the full `max_cg_iter`, and the
+diagnostics describe the retry alone. Dense always materializes the plan. In the Top-k HVP
 diagnostics, degree zero means projected Jacobi unless `topk_fallback` is
 `"invalid diagonal"`, which selects the projector. Width one selects Jacobi
 directly. A degenerate interval sets `topk_fallback="degenerate interval"`.
@@ -393,12 +394,16 @@ matrix precision settings. Disable global CUDA matmul TF32 for strict FP32.
 The legacy selectors remain mutually exclusive. The old fused selector
 runs two ordered kernels to avoid a grid-wide spin barrier. Choose streaming
 or dense for Jacobi, Neumann or Top-k PCG and residual restarts.
-With `shift_mode="mass"` or with `preconditioner="topk"` at `tau2=0`, let
+With `preconditioner="topk"` and either `shift_mode="mass"` or `tau2=0`, let
 `c` be the realized column sums on active targets. For physical target
 potential `z`, CG solves for `sqrt(c) * z` orthogonal to `sqrt(c)`.
 All reported residuals and tolerances use the equation divided by `sqrt(c)`.
 Supply `cg_x0` in physical units. Other balanced solves use the ordinary
 mean-zero subspace on active targets.
+
+The low-level HVP and implicit gradient functions do not center the clouds. Move both clouds
+near the origin before computing the potentials. A common offset far larger than the clouds
+loses digits in the pairwise costs, also in FP64, and `cg_converged` does not detect it.
 
 - `cg_residual` and `cg_relative_residual` report the full equation's residual norm
   and its ratio to the original right-hand-side norm.
@@ -439,9 +444,11 @@ five ordinary sweeps precede up to 60 accepted steps. Choose `preconditioner="to
 solver's plan and satisfy Armijo ascent within an FP64 rounding allowance. A tiny computed dual decrease
 can therefore pass. The returned `info.marginal_l1` is the larger of the two marginal
 L1 errors recomputed over all pairs. Check `info.converged` before using the potentials.
-FP64 rounding limits this check: costs of size `C` leave an uncertainty of about `2e-16 * C / eps`
-in the marginal error, so keep `tol` above that. The same limit applies to very small `cg_rtol`
-in Top-k HVPs and implicit gradients.
+FP64 rounding limits this check. For `d` features, plain summation of squared differences can
+perturb a cost exponent by order `d * 2^-53 * C / eps`. Verification uses compensated sums when
+the estimated error is large relative to `tol`. Subtraction, squaring and scaling still round.
+In Top-k HVPs and implicit gradients, the reported residual measures the assembled Schur system.
+Cancellation while forming its right-hand side can limit accuracy even at ordinary CG tolerances.
 
 On failure, `info.reason` reports `nonfinite starting point`, `step limit`,
 `no acceptable step` or `final check`. Rejected trials leave the current iterate unchanged.

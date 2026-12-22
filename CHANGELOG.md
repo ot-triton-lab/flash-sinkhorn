@@ -8,8 +8,8 @@
   too.
 - Add `sinkhorn_newton`, a damped Newton refinement of balanced potentials in FP64 over all
   pairs, with the same preconditioner.
-- Add `shift_mode="mass"` (`hvp_shift_mode`), which weights the Schur damping by the target
-  masses. The default `"raw"` is unchanged.
+- Add `shift_mode="mass"` (`hvp_shift_mode`) for Top-k, which weights the Schur damping by the
+  target masses. The default `"raw"` is unchanged.
 
 ## 0.4.2
 

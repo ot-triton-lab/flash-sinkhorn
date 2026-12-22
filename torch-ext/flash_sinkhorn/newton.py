@@ -121,12 +121,53 @@ def _split_scale(cost_scale):
     return scale, cost_scale / scale / scale
 
 
-def _cost_tiles(x, y, cost_scale):
+def _sum_squares(delta):
+    """Compensate the reduction of nonnegative FP64 squares, reusing delta."""
+    squares = delta.square_()
+    total = squares.sum(-1)
+    if squares.shape[-1] <= 2:
+        return total
+    # FastTwoSum with a common, larger addend. The high parts are on
+    # one grid and sum exactly. Accumulate the small remainders separately.
+    safe = total < torch.finfo(total.dtype).max / 4
+    offset = torch.where(safe, 2 * total, 0.)[..., None]
+    high = (squares + offset).sub_(offset)
+    low = squares.sub_(high)
+    return torch.where(safe, high.sum(-1) + low.sum(-1), total)
+
+
+def _cost_rounding(x, y, eps, cost_scale):
+    """Estimate the maximum exponent error, allowing for subtraction and products."""
+    spread = torch.maximum(x.amax(0), y.amax(0)) - torch.minimum(x.amin(0), y.amin(0))
+    scale, factor = _split_scale(cost_scale)
+    # As in _cost_tiles, apply the power of two before squaring. Include eps
+    # before the square too, so small squared spreads do not spuriously vanish.
+    exponent = float(spread.mul_(scale).div_(math.sqrt(eps)).square_().sum()) * factor
+    return (x.shape[1] + 4) * (torch.finfo(x.dtype).eps / 2) * exponent
+
+
+def _improves(a, b, start, end, error, eps):
+    """Whether the end potentials certainly have a smaller marginal error than the start.
+
+    If both errors were at most E, the plan masses would differ by at most 2 E. Since
+    exp(t) >= 1 + t, the dual gain would then be at most E (2 eps + max|df| + max|dg|).
+    The allowance covers rounding in the two sums of the gain.
+    """
+    df, dg = end[0] - start[0], end[1] - start[1]
+    size = float(a @ (end[0].abs() + start[0].abs()) + b @ (end[1].abs() + start[1].abs()))
+    slack = (len(a) + len(b)) * torch.finfo(a.dtype).eps * size
+    bound = error * (2 * eps + float(df.abs().amax()) + float(dg.abs().amax()))
+    return float(a @ df + b @ dg) - slack > 1.01 * bound
+
+
+def _cost_tiles(x, y, cost_scale, compensate=True):
     """Sum squared differences directly, bounding the feature workspace."""
+    compensate = compensate and x.shape[1] > 2
     scale, factor = _split_scale(cost_scale)
     if scale < 1.:
         x, y, scale = x * scale, y * scale, 1.
-    pairs = max(1, min(FP64Plan._TILE_ENTRIES, 2 * FP64Plan._TILE_ENTRIES // x.shape[1]))
+    # The compensated reduction uses a second feature tensor.
+    pairs = max(1, min(FP64Plan._TILE_ENTRIES, (1 if compensate else 2) * FP64Plan._TILE_ENTRIES // x.shape[1]))
     cols = min(len(y), pairs)
     rows = pairs // cols
     for start in range(0, len(x), rows):
@@ -136,16 +177,16 @@ def _cost_tiles(x, y, cost_scale):
             delta = x[i, None] - y[None, j]
             if scale != 1.:
                 delta.mul_(scale)
-            cost = delta.square_().sum(-1).mul_(factor)
+            cost = (_sum_squares(delta) if compensate else delta.square_().sum(-1)).mul_(factor)
             del delta
             yield i, j, cost
 
 
-def _all_pairs_l1(x, y, a, b, f, g, eps, cost_scale):
+def _all_pairs_l1(x, y, a, b, f, g, eps, cost_scale, compensate=True):
     """Check the returned standard potentials on the positive support."""
     rows, cols = torch.zeros_like(a), torch.zeros_like(b)
     la, lb = a.log(), b.log()
-    for i, j, cost in _cost_tiles(x, y, cost_scale):
+    for i, j, cost in _cost_tiles(x, y, cost_scale, compensate):
         u, v = f[i, None], g[None, j]
         # TwoSum retains a small addend when the other nearly cancels C.
         s = u + v
@@ -244,10 +285,20 @@ def sinkhorn_newton(
     def at(g):
         return _Point(xs, ys, wa, wb, g, eps, factor, store)
 
-    def check(p):
-        return _all_pairs_l1(xa, ya, wa, wb, p.f, p.g, eps, cost_scale)
+    rounding = _cost_rounding(xa, ya, eps, cost_scale)
+    compensate = xa.shape[1] <= 2 or not math.isfinite(rounding) or rounding > math.log1p(.01 * tol)
+    uncertainty = 0. if compensate else math.expm1(rounding)
+
+    def check(f, g, *, force=False):
+        error = _all_pairs_l1(xa, ya, wa, wb, f, g, eps, cost_scale, compensate or force)
+        # A small exponent error can still reverse a borderline stopping test.
+        if not (compensate or force) and abs(error - tol) <= (1 + error) * uncertainty:
+            error = _all_pairs_l1(xa, ya, wa, wb, f, g, eps, cost_scale, True)
+        return error
 
     point = at(torch.zeros_like(wb) if g_init is None else g_init.detach().double()[keep_y])
+    # Preserve only the two vectors, so a warm start never pins a plan.
+    warm = (point.f, point.g) if g_init is not None else None
     for _ in range(sweeps):
         if not math.isfinite(point.error) or point.error <= tol:
             break
@@ -260,7 +311,7 @@ def sinkhorn_newton(
     while not reason:
         if point.error <= tol:
             if verified is None:
-                verified = check(point)
+                verified = check(point.f, point.g)
             if math.isfinite(verified) and verified <= tol:
                 break
             if point.error == 0 or steps >= max_steps or not math.isfinite(verified):
@@ -298,14 +349,32 @@ def sinkhorn_newton(
             if omega > SHIFT_FAIL:
                 reason = "no acceptable step"
 
+    error = check(point.f, point.g) if verified is None else verified
+    active_f, active_g = point.f, point.g
+    # Compare the input and output on the original clouds only at exit.
+    if warm is not None and active_g is not warm[1] and error == 0. and not compensate:
+        error = check(active_f, active_g, force=True)
+    # Skip the extra pass when the dual gain already rules out a better start.
+    if warm is not None and active_g is not warm[1] and error != 0. and (compensate or not _improves(
+            wa, wb, warm, (active_f, active_g), error + (1 + error) * uncertainty, eps)):
+        start_error = check(*warm)
+        if (not compensate and math.isfinite(start_error + error)
+                and abs(start_error - error) <= (2 + start_error + error) * uncertainty):
+            start_error = check(*warm, force=True)
+            error = check(active_f, active_g, force=True)
+        if math.isfinite(start_error) and (not math.isfinite(error) or start_error < error):
+            active_f, active_g = warm
+            error = start_error
+            if error <= tol:
+                reason = ""
+
     # Zero-weight points receive the c-transform of the active potentials.
     f, g = torch.empty_like(a), torch.empty_like(b)
-    f[keep_x], g[keep_y] = point.f, point.g
+    f[keep_x], g[keep_y] = active_f, active_g
     if len(wa) < n:
-        f[~keep_x] = _c_transform(X[~keep_x], ya, wb, point.g, eps, cost_scale)
+        f[~keep_x] = _c_transform(X[~keep_x], ya, wb, active_g, eps, cost_scale)
     if len(wb) < m:
-        g[~keep_y] = _c_transform(Y[~keep_y], xa, wa, point.f, eps, cost_scale)
-    error = check(point) if verified is None else verified
+        g[~keep_y] = _c_transform(Y[~keep_y], xa, wa, active_f, eps, cost_scale)
     finite = bool(torch.isfinite(f).all() & torch.isfinite(g).all())
     if not reason and not (finite and error <= tol):
         reason = "final check"
