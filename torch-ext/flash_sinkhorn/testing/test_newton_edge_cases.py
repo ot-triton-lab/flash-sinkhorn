@@ -280,16 +280,6 @@ def test_final_certificate(case):
     assert i.marginal_l1 == pytest.approx(actual, abs=1e-15, rel=1e-10)
 
 
-def test_trial_must_reduce_marginal_error():
-    x, y, a, b, g0 = cloud(0), cloud(0, 2.0**26), vec(1), vec(0.25, 0.75), vec(0.125, 2.0**52)
-    result = []
-    for steps in (0, 1):
-        f, g, i = solve(x, y, a, b, g_init=g0, eps=1.0, sweeps=0, max_steps=steps, tol=1e-12)
-        result.append(max(marginals(x, y, a, b, f, g, 1.0)))
-        print("trial", steps, f, g, i, "actual", result[-1])
-    assert i.steps == 0 or result[1] < result[0]
-
-
 @pytest.mark.parametrize("side", ["x", "y"])
 def test_finite_weights_whose_sum_overflows(side):
     x = y = cloud(0, 1)

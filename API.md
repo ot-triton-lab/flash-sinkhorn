@@ -435,8 +435,8 @@ the opposite active support. The FP64 outputs are detached.
 
 Newton is local. At small `eps`, use a finite active `g_init` from Sinkhorn. By default
 five ordinary sweeps precede up to 60 accepted steps. Choose `preconditioner="topk"`
-(default, up to 40 entries per row) or `"jacobi"`. A trial must reduce marginal error and
-satisfy Armijo ascent within an FP64 rounding allowance. A tiny computed dual decrease
+(default, up to 40 entries per row) or `"jacobi"`. A trial must reduce the marginal error of the
+solver's plan and satisfy Armijo ascent within an FP64 rounding allowance. A tiny computed dual decrease
 can therefore pass. The returned `info.marginal_l1` is the larger of the two marginal
 L1 errors recomputed over all pairs. Check `info.converged` before using the potentials.
 FP64 rounding limits this check: costs of size `C` leave an uncertainty of about `2e-16 * C / eps`

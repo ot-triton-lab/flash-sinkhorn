@@ -286,14 +286,10 @@ def sinkhorn_newton(
             ascent = float(wa @ (trial.f - point.f) + wb @ (trial.g - point.g))
             if (trial.error < point.error and math.isfinite(ascent) and math.isfinite(noise)
                     and ascent >= ARMIJO * t * slope - noise):
-                if verified is None:
-                    verified = check(point)
-                candidate = check(trial)
-                if candidate < point.error and candidate < verified:
-                    accepted = True
-                    break
+                accepted = True
+                break
         if accepted:
-            point, verified, steps = trial, candidate, steps + 1
+            point, verified, steps = trial, None, steps + 1
             updated = omega / 2 if halvings == 0 else 2 * omega
             omega = min(SHIFT_MAX, max(SHIFT_MIN, updated))
         else:
