@@ -35,6 +35,7 @@ def conjugate_gradient(
     atol: float = 1e-6,
     preconditioner: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     stabilise_every: int = 0,
+    check_preconditioner: bool = False,
 ) -> Tuple[torch.Tensor, CGInfo]:
     """Minimal CG for symmetric positive definite systems.
 
@@ -56,6 +57,8 @@ def conjugate_gradient(
         Preconditioner function M^{-1} @ v
     stabilise_every : int
         Recompute true residual every N iterations to reduce drift (0 = disabled)
+    check_preconditioner : bool
+        Stop when ``r @ M^{-1} r`` is not finite and positive (one more host read per iteration)
 
     Returns
     -------
@@ -90,6 +93,10 @@ def conjugate_gradient(
     breakdown = ""
     iters = int(max_iter)
     for it in range(int(max_iter)):
+        if check_preconditioner and not 0 < float(rz_old) < math.inf:
+            breakdown = "nonpositive preconditioner"
+            iters = it
+            break
         Ap = matvec(p)
         denom = torch.dot(p, Ap)
         curvature = float(denom)
