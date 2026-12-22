@@ -18,6 +18,7 @@ __all__ = [
 
 from .cg import CGInfo, conjugate_gradient
 from .kernels._schur import TiledFP64Plan, TransportPlan, device_cg
+from .kernels._topk import FP64Plan, topk_preconditioner
 from .kernels._common import log_weights
 # Import FlashSinkhorn for the solver (no longer using deprecated geomloss module)
 from .kernels.sinkhorn_flashstyle_sqeuclid import (
@@ -40,6 +41,10 @@ class HvpInfo:
     cg_iters includes both phases when auto retries, and cg_fp64_iters
     counts only the retry. Residuals refer to the final solve, which uses
     FP64 plan products even with allow_tf32=True when a retry occurs.
+    With shift_mode="mass" all residuals and the tolerance refer to the
+    system scaled by the inverse square roots of the target masses.
+    topk_degree and topk_fallback describe the "topk" preconditioner that was
+    built. Degree 0 is Jacobi scaling.
     """
     cg_converged: bool
     cg_iters: int
@@ -53,6 +58,8 @@ class HvpInfo:
     cg_projected_residual: float = 0.
     cg_discarded_residual: float = 0.
     cg_fp64_iters: int = 0
+    topk_degree: int = 0
+    topk_fallback: str = ""
 
 
 def geomloss_to_ott_potentials(
@@ -206,6 +213,9 @@ def hvp_x_sqeuclid_from_potentials(
     autotune: bool = True,
     cg_x0: Optional[torch.Tensor] = None,
     cg_backend: Optional[str] = None,
+    shift_mode: str = "raw",
+    topk: int = 40,
+    _plan: Optional[FP64Plan] = None,
 ) -> Tuple[torch.Tensor, HvpInfo] | Tuple[torch.Tensor, torch.Tensor, HvpInfo]:
     """OTT-Hessian-style HVP w.r.t x using streaming transport primitives.
 
@@ -240,6 +250,17 @@ def hvp_x_sqeuclid_from_potentials(
         FP64 for balanced, damped streaming systems when the
         iteration budget exceeds 32 and each sweep needs at most 64 tiles
         of 256 by 4096 pairs. "none", "jacobi" and "neumann" stay in FP32.
+        "topk" solves balanced systems in FP64 with a Chebyshev polynomial of
+        the overlaps between targets, estimated from the ``topk`` largest entries
+        of each plan row. It returns FP64 when A is FP64. It stores the plan when
+        that takes at most half of the free memory (or with cg_backend="dense")
+        and otherwise re-evaluates it in every iteration.
+    shift_mode : str
+        "raw" adds eps * tau2 * I to the target Schur complement, "mass" adds
+        eps * tau2 * diag(P.T 1). A raw shift perturbs small targets more.
+        Balanced transport only.
+    topk : int
+        Entries kept per plan row for preconditioner="topk".
     cg_backend : str, optional
         "streaming", "batched", "compiled" or "dense". Dense materializes
         the plan in O(nm) memory. Legacy flags are mutually exclusive.
@@ -255,8 +276,14 @@ def hvp_x_sqeuclid_from_potentials(
     if backend not in ("streaming", "batched", "compiled", "dense"):
         raise ValueError("Unknown CG backend.")
     mode = str(preconditioner).lower() if use_preconditioner else "none"
-    if mode not in ("auto", "none", "jacobi", "neumann") or precond_terms < 0:
-        raise ValueError("Use auto, none, jacobi or neumann with nonnegative precond_terms.")
+    if mode not in ("auto", "none", "jacobi", "neumann", "topk") or precond_terms < 0:
+        raise ValueError("Use auto, none, jacobi, neumann or topk with nonnegative precond_terms.")
+    if shift_mode not in ("raw", "mass"):
+        raise ValueError("shift_mode must be raw or mass.")
+    if (mode == "topk" or shift_mode == "mass") and not (rho_x is None and rho_y is None):
+        raise ValueError("Top-k preconditioning and mass-weighted shifts require balanced transport.")
+    if mode == "topk" and int(topk) < 1:
+        raise ValueError("topk must be positive.")
     if mode == "auto" and (backend != "streaming" or rho_x is not None or rho_y is not None or tau2 == 0):
         mode = "none"
     if backend in ("batched", "compiled") and (mode != "none" or cg_stabilise_every):
@@ -265,21 +292,30 @@ def hvp_x_sqeuclid_from_potentials(
         raise ValueError("Marginal penalties must be positive and finite.")
     if any(not math.isfinite(v) or v < 0 for v in (tau2, max_cg_iter, cg_atol, cg_rtol, cg_stabilise_every)):
         raise ValueError("Damping, iteration limits and CG tolerances must be nonnegative.")
+    solve = dict(
+        backend=backend, rho_x=rho_x, rho_y=rho_y, tau2=tau2, lambda_indef=lambda_indef,
+        return_components=return_components, max_cg_iter=max_cg_iter, cg_rtol=cg_rtol, cg_atol=cg_atol,
+        cg_stabilise_every=cg_stabilise_every, mode=mode, precond_terms=precond_terms, cg_x0=cg_x0,
+        mass_shift=shift_mode == "mass", topk=int(topk),
+    )
+    if mode == "topk":
+        with torch.no_grad():
+            plan = _plan or FP64Plan(x, y, f_hat, g_hat, eps=eps, cost_scale=cost_scale,
+                                     cache=True if backend == "dense" else None)
+            *products, info = _hvp_from_plan(plan, A, **solve)
+        dtype = torch.float64 if A.dtype == torch.float64 else torch.float32
+        return (*(part.to(dtype) for part in products), info)
     plan = TransportPlan(x, y, f_hat, g_hat, eps=eps, cost_scale=cost_scale, dense=backend == "dense",
                          allow_tf32=allow_tf32, use_exp2=use_exp2, autotune=autotune,
                          block_m=block_m, block_n=block_n, block_k=block_k, num_warps=num_warps,
                          num_stages=num_stages)
-    return _hvp_from_plan(
-        plan, A, backend=backend, rho_x=rho_x, rho_y=rho_y, tau2=tau2,
-        lambda_indef=lambda_indef, return_components=return_components,
-        max_cg_iter=max_cg_iter, cg_rtol=cg_rtol, cg_atol=cg_atol, cg_stabilise_every=cg_stabilise_every,
-        mode=mode, precond_terms=precond_terms, cg_x0=cg_x0,
-    )
+    return _hvp_from_plan(plan, A, **solve)
 
 
 def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol, cg_atol,
                    lambda_indef=1., return_components=False, cg_stabilise_every=0,
-                   mode="none", precond_terms=3, cg_x0=None, previous_step=None):
+                   mode="none", precond_terms=3, cg_x0=None, previous_step=None,
+                   mass_shift=False, topk=40):
     x, y = plan.x, plan.y
     eps_f, cost_scale = plan.eps, plan.cost_scale
     if A.shape != x.shape or A.device != x.device:
@@ -293,8 +329,16 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     floor = max(1e-12, eps_f * 1e-10)
     diag_x = a_hat.clamp_min(floor) * (1. if rho_x is None else 1. + eps_f / rho_x)
     denom = b_hat.clamp_min(floor) * (1. if rho_y is None else 1. + eps_f / rho_y)
+    if mode == "topk" and bool(((a_hat < floor) & plan.active_x).any() | ((b_hat < floor) & plan.active_y).any()):
+        raise ValueError("Top-k preconditioning requires a plan with positive mass at every active point.")
+    # Solve for u = root * z, where the mass-weighted shift is a multiple of I
+    # and the constant mode becomes root. Without a shift both systems agree
+    # and Top-k uses the masses as weights. None keeps the original variables.
+    root = None
+    if mass_shift or (mode == "topk" and tau2 == 0):
+        root = torch.where(plan.active_y, denom.sqrt(), 1.)
     if is_balanced:
-        denom = denom + eps_f * tau2
+        denom = denom + eps_f * tau2 * (denom if mass_shift else 1.)
     # On inactive sites both coupling and RHS vanish. Give these decoupled
     # equations a unit diagonal so preconditioning cannot amplify roundoff.
     diag_x = torch.where(plan.active_x, diag_x, 1.)
@@ -311,6 +355,14 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     def schur(v):
         return denom * v - plan.coupling(v, diag_x)
 
+    if root is not None:
+        original, gauge = schur, root * plan.active_y
+        gauge = gauge / gauge.norm()
+        rhs = rhs / root
+
+        def schur(v):
+            return original(v / root) / root
+
     # For balanced transport S 1 = eps*tau2 1 and the RHS sums to zero.
     # Project out roundoff in this mode, including the nullspace at tau2=0.
     active_count = plan.active_y.sum().clamp_min(1) if is_balanced else None
@@ -318,6 +370,9 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     def project(v):
         if not is_balanced:
             return v
+        if root is not None:
+            active_v = torch.where(plan.active_y, v, 0.)
+            return active_v - gauge * (gauge @ active_v)
         # Only active target sites belong to the balanced constant mode.
         active_v = torch.where(plan.active_y, v, 0.)
         return active_v - plan.active_y * (active_v.sum() / active_count)
@@ -331,21 +386,37 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     if mode in ("auto", "schur"):
         # Invert the true Schur diagonal on the mean-zero subspace.
         # The damping is a lower bound on the balanced diagonal.
-        diagonal = plan.schur_diagonal(diag_x, denom).clamp_min(eps_f * tau2)
-        inv = diagonal.reciprocal().masked_fill(~plan.active_y, 0.)
-        weights = inv / inv.sum().clamp_min(torch.finfo(inv.dtype).tiny)
+        diagonal = plan.schur_diagonal(diag_x, denom)
+        if root is not None:
+            diagonal = diagonal / root.square()
+        inv = diagonal.clamp_min(eps_f * tau2).reciprocal().masked_fill(~plan.active_y, 0.)
+        mode_vector = 1. if root is None else gauge
+        weights = inv * mode_vector
+        weights = weights / (weights * mode_vector).sum().clamp_min(torch.finfo(inv.dtype).tiny)
+    if mode == "topk":
+        # One setup serves every direction at a fixed plan, shift and width.
+        key = (float(tau2), bool(mass_shift), topk)
+        if getattr(plan, "topk_setup", (None,))[0] != key:
+            plan.topk_setup = key, topk_preconditioner(
+                plan, diag_x, b_hat, torch.ones_like(b_hat) if root is None else root.square(),
+                eps_f * tau2, k=topk)
+        sparse = plan.topk_setup[1]
 
     def precondition(v):
+        if mode == "topk":
+            return sparse(v)
         if mode in ("auto", "schur"):
             t = v * inv
-            return t - weights * t.sum()
+            return t - weights * (t * mode_vector).sum()
         # PCG on S with M^-1 = sum_k (D^-1 K)^k D^-1, K=P.T diag_x^-1 P.
         # Each term is symmetric. Jacobi is just the zeroth term.
-        term = project(v) / denom
+        diagonal_part = denom if root is None else denom / root.square()
+        term = project(v) / diagonal_part
         result = term
         if mode == "neumann":
             for _ in range(precond_terms):
-                term = plan.coupling(term, diag_x) / denom
+                term = (plan.coupling(term, diag_x) if root is None
+                        else plan.coupling(term / root, diag_x) / root) / diagonal_part
                 result = result + term
         return project(result)
 
@@ -355,7 +426,7 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     rhs_norm = projected_rhs.norm()
     norm = float(rhs_norm)
     scale = torch.where(rhs_norm > 0, rhs_norm, 1.)
-    initial = None if cg_x0 is None else project(cg_x0.to(x.dtype))
+    initial = None if cg_x0 is None else project(cg_x0.to(x.dtype) * (1. if root is None else root))
     init_norm = norm if initial is None else float(project(rhs - schur(initial)).norm())
     tolerance = max(cg_atol * norm, cg_rtol * init_norm)
     budget = min(_AUTO_FP32_STEPS, max_cg_iter // 2) if mode == "auto" else max_cg_iter
@@ -380,7 +451,7 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     else:
         u, cg_info = conjugate_gradient(
             linear_op, normalized_rhs, preconditioner=None if mode == "none" else precondition,
-            stabilise_every=cg_stabilise_every, **options,
+            stabilise_every=cg_stabilise_every, check_preconditioner=mode == "topk", **options,
         )
     z2 = project(u) * scale
     # Recompute in original units, after rescaling the returned solution.
@@ -408,13 +479,15 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
                 TiledFP64Plan(plan), A, backend=backend, rho_x=rho_x, rho_y=rho_y, tau2=tau2,
                 max_cg_iter=max_cg_iter - cg_info.cg_iters, cg_atol=cg_atol, cg_rtol=cg_rtol,
                 lambda_indef=lambda_indef, return_components=return_components,
-                cg_stabilise_every=cg_stabilise_every, mode="schur", cg_x0=cg_x0,
+                cg_stabilise_every=cg_stabilise_every, mode="schur", cg_x0=cg_x0, mass_shift=mass_shift,
                 previous_step=None if cg_info.breakdown else (z2, projected_error),
             )
         info = replace(refined, cg_iters=cg_info.cg_iters + refined.cg_iters,
                        cg_fp64_iters=refined.cg_iters)
         return (*(part.float() for part in products), info)
 
+    if root is not None:
+        z2 = z2 / root
     vec2_z = plan.apply(z2, 1)
     z1 = y1 - vec2_z / diag_x
     Py_z2 = plan.apply(y, 1, scale=z2)
@@ -446,6 +519,8 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
         cg_relative_residual=relative,
         cg_tolerance=tolerance,
         diagnostic_msg=cg_info.breakdown,
+        topk_degree=sparse.degree if mode == "topk" else 0,
+        topk_fallback=sparse.fallback if mode == "topk" else "",
     )
 
     if return_components:
@@ -487,6 +562,8 @@ def hvp_x_sqeuclid(
     block_k: Optional[int] = None,
     num_warps: Optional[int] = None,
     num_stages: int = 2,
+    shift_mode: str = "raw",
+    topk: int = 40,
 ) -> Tuple[torch.Tensor, HvpInfo]:
     """End-to-end HVP: solve prelast potentials then compute H@A (w.r.t x). Balanced OT only."""
 
@@ -533,6 +610,8 @@ def hvp_x_sqeuclid(
         autotune=autotune,
         num_warps=int(num_warps or 4),
         num_stages=num_stages,
+        shift_mode=shift_mode,
+        topk=topk,
     )
 
 
@@ -566,6 +645,8 @@ def inverse_hvp_x_sqeuclid_from_potentials(
     block_k: Optional[int] = None,
     num_warps: int = 4,
     num_stages: int = 2,
+    shift_mode: str = "raw",
+    topk: int = 40,
 ) -> Tuple[torch.Tensor, HvpInfo]:
     """Solve H @ z = gr for z, i.e., compute z = H⁻¹ @ gr (inverse HVP).
 
@@ -629,6 +710,10 @@ def inverse_hvp_x_sqeuclid_from_potentials(
     gr_flat = gr.float().reshape(-1)
 
     failed_inner = 0
+    # Top-k stores its plan and sparse setup on this object, so build it once.
+    shared = None
+    if use_preconditioner and str(preconditioner).lower() == "topk":
+        shared = FP64Plan(x.detach(), y.detach(), f_hat.detach(), g_hat.detach(), eps=eps, cost_scale=cost_scale)
 
     def hvp_matvec(v_flat: torch.Tensor) -> torch.Tensor:
         """Compute H @ v using our HVP function."""
@@ -656,6 +741,9 @@ def inverse_hvp_x_sqeuclid_from_potentials(
             block_k=block_k,
             num_warps=num_warps,
             num_stages=num_stages,
+            shift_mode=shift_mode,
+            topk=topk,
+            _plan=shared,
         )
         failed_inner += int(not inner.cg_converged)
         return hvp_result.reshape(-1)

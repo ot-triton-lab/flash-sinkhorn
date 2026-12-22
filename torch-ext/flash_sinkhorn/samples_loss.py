@@ -407,6 +407,8 @@ class SamplesLoss(torch.nn.Module):
         pad_to_multiple: Optional[int] = None,
         # Target marginal residual of backend="multiscale"
         tol: Optional[float] = None,
+        hvp_shift_mode: str = "raw",
+        hvp_topk: int = 40,
     ):
         super().__init__()
 
@@ -543,6 +545,9 @@ class SamplesLoss(torch.nn.Module):
         self.hvp_preconditioner = str(hvp_preconditioner)
         self.hvp_precond_terms = int(hvp_precond_terms)
         self.hvp_use_preconditioner = bool(hvp_use_preconditioner)
+        if hvp_shift_mode not in ("raw", "mass"):
+            raise ValueError("hvp_shift_mode must be raw or mass.")
+        self.hvp_shift_mode, self.hvp_topk = str(hvp_shift_mode), int(hvp_topk)
 
         self.register_buffer("label_cost_matrix", label_cost_matrix, persistent=False)
         self.lambda_x = float(lambda_x)
@@ -596,6 +601,8 @@ class SamplesLoss(torch.nn.Module):
             threshold=self.threshold,
             inner_iterations=self.inner_iterations,
             stop_mode=self.stop_mode,
+            hvp_shift_mode=self.hvp_shift_mode,
+            hvp_topk=self.hvp_topk,
         )
 
     def _eps_list_for_inputs(self, x: torch.Tensor, y: torch.Tensor, a=None, b=None) -> Sequence[float]:

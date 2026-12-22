@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Add `preconditioner="topk"` for balanced Hessian-vector products (`hvp_preconditioner` in
+  `SamplesLoss`): a Chebyshev polynomial of the target overlaps from the largest plan entries
+  of each row, solved in FP64.
+- Add `shift_mode="mass"` (`hvp_shift_mode`), which weights the Schur damping by the target
+  masses. The default `"raw"` is unchanged.
+
 ## 0.4.2
 
 ### FlashSinkhorn 2

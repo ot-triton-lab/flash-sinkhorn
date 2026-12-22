@@ -78,6 +78,8 @@ class _SinkhornConfig:
     # Adaptive padding: original unpadded sizes for masked early stopping
     n_orig: Optional[int] = None
     m_orig: Optional[int] = None
+    hvp_shift_mode: str = "raw"
+    hvp_topk: int = 40
     stop_mode: str = "potential_linf"
 
 
@@ -132,6 +134,8 @@ class _SinkhornGradFn(torch.autograd.Function):
         lambda_y: float = 0.0,
         f_mass: Optional[torch.Tensor] = None,
         g_mass: Optional[torch.Tensor] = None,
+        hvp_shift_mode: str = "raw",
+        hvp_topk: int = 40,
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         # The gradient is computed at grad_scale = 1 and scaled afterwards, so that the double backward can return
         # its derivative with respect to grad_scale, which a loss composed with a nonlinear function needs.
@@ -193,6 +197,7 @@ class _SinkhornGradFn(torch.autograd.Function):
         ctx.hvp_preconditioner = str(hvp_preconditioner)
         ctx.hvp_precond_terms = int(hvp_precond_terms)
         ctx.hvp_use_preconditioner = bool(hvp_use_preconditioner)
+        ctx.hvp_shift_mode, ctx.hvp_topk = str(hvp_shift_mode), int(hvp_topk)
         ctx.rho_x = rho_x
         ctx.rho_y = rho_y
         ctx.cost_scale = float(cost_scale)
@@ -254,6 +259,8 @@ class _SinkhornGradFn(torch.autograd.Function):
                     preconditioner=ctx.hvp_preconditioner,
                     precond_terms=ctx.hvp_precond_terms,
                     use_preconditioner=ctx.hvp_use_preconditioner,
+                    shift_mode=ctx.hvp_shift_mode,
+                    topk=ctx.hvp_topk,
                     allow_tf32=False,  # HVP requires full fp32 precision
                     use_exp2=ctx.use_exp2,
                     autotune=ctx.autotune,
@@ -504,6 +511,8 @@ class _SinkhornCostFn(torch.autograd.Function):
                 ctx.lambda_y,
                 f_cost,
                 g_cost,
+                config.hvp_shift_mode,
+                config.hvp_topk,
             )
             grad_x = gx if x.requires_grad else None
             grad_y = gy if y.requires_grad else None

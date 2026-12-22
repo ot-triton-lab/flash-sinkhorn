@@ -217,7 +217,9 @@ They cannot enable double backward on FS2.
 | `hvp_max_cg_iter` | `int` | `300` | Max CG iterations for HVP solve. |
 | `hvp_cg_rtol` | `float` | `1e-6` | Relative tolerance for CG. |
 | `hvp_cg_atol` | `float` | `1e-6` | Absolute tolerance on the normalized Schur system after projection, when applicable. |
-| `hvp_preconditioner` | `str` | `"auto"` | Automatic FP64 retry for difficult balanced solves. Choose `"none"`, `"jacobi"` or `"neumann"` for FP32 only. |
+| `hvp_preconditioner` | `str` | `"auto"` | Automatic FP64 retry for difficult balanced solves. Choose `"none"`, `"jacobi"` or `"neumann"` for FP32 only, or `"topk"` for a sparse Chebyshev preconditioner in FP64 (see below). |
+| `hvp_shift_mode` | `str` | `"raw"` | `"raw"` adds `eps * hvp_tau2` to every diagonal entry of the target Schur complement. `"mass"` multiplies it by the target mass, which perturbs small targets less. Balanced OT only. |
+| `hvp_topk` | `int` | `40` | Entries kept per plan row by `hvp_preconditioner="topk"`. |
 
 With `"auto"`, the FP64 retry is available for balanced streaming HVPs with positive
 `hvp_tau2`, more than 32 iterations in the budget and at most 64 tiles per sweep
@@ -237,6 +239,14 @@ between precisions is smaller than the FP32 residual itself. Otherwise it restar
 from the original guess. The tolerance still uses the original guess evaluated in the
 final precision. The output stays FP32. A retry can be substantially slower. To disable
 it, set `hvp_preconditioner="none"` or `hvp_use_preconditioner=False`.
+
+`"topk"` keeps the exact diagonal of the Schur complement and approximates its off-diagonal
+overlaps from the `hvp_topk` largest plan entries of each row. The full plan still defines the
+products and residuals, so the choice of `hvp_topk` affects the iteration count and not the system being
+solved. The whole solve runs in FP64. It stores the `n x m` plan when that takes at most half of
+the free GPU memory and otherwise re-evaluates it in every iteration, which is slow for large clouds.
+`HvpInfo.topk_degree` reports the polynomial degree, where 0 means Jacobi scaling, and
+`HvpInfo.topk_fallback` gives the reason when the sparse part was rejected.
 
 Hessian-vector products (a double backward) are supported with respect to `x` for the raw OT cost, with `y` and the
 weights fixed, `debias=False` and no active label cost; the loss may enter a nonlinear function (`loss ** 2`, ...).
