@@ -10,6 +10,11 @@
   pairs, with the same preconditioner.
 - Add `shift_mode="mass"` (`hvp_shift_mode`) for Top-k, which weights the Schur damping by the
   target masses. The default `"raw"` is unchanged.
+- Tune the plan-matrix and HVP kernels separately for row scaling, `use_exp2`, `allow_tf32` and
+  single-point clouds. A configuration tuned for one variant could be reused for another and
+  exceed the GPU's shared memory.
+- Resume conjugate gradients in Hessian-vector products when rounding leaves the residual in
+  original units just above the tolerance. These solves reported no convergence.
 
 ## 0.4.2
 
