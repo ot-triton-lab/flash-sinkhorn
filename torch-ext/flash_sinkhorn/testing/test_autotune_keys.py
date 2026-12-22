@@ -53,8 +53,9 @@ def test_arithmetic_variants_are_tuned_apart(monkeypatch, kernel, change):
     assert len(tuner.cache) == 2
 
 
+@pytest.mark.parametrize("side", ["reduced", "output"])
 @pytest.mark.parametrize("kernel", ["axis1", "axis0", "mat5"])
-def test_single_point_clouds_are_tuned_apart(monkeypatch, kernel):
+def test_single_point_clouds_are_tuned_apart(monkeypatch, kernel, side):
     """Triton compiles a size of 1 as a constant, so its shared memory use differs."""
     tuner = {
         "axis1": apply_flash._apply_plan_axis1_mat_flashstyle_kernel_autotune,
@@ -64,13 +65,16 @@ def test_single_point_clouds_are_tuned_apart(monkeypatch, kernel):
     monkeypatch.setattr(tuner, "cache", {})
     x, y, mat, zero = _clouds()
     for size in (1, 2):
+        # x and mat are the full cloud, small has one or two points.
         small, z = y[:size], zero[:size]
         if kernel == "mat5":
-            apply_ott.mat5_sqeuclid(x, small, zero, z, mat, eps=0.5)
+            args = (x, small, zero, z, mat) if side == "reduced" else (small, x, z, zero, mat[:size])
+            apply_ott.mat5_sqeuclid(*args, eps=0.5)
             continue
         axis = int(kernel[-1])
-        a, b, za, zb = (x, small, zero, z) if axis == 1 else (small, x, z, zero)
+        small_first = (axis == 0) == (side == "reduced")
+        a, b, za, zb = (small, x, z, zero) if small_first else (x, small, zero, z)
         apply_flash.apply_plan_mat_flashstyle(
-            a, b, za, zb, za, zb, mat[:size], eps=0.5, axis=axis,
+            a, b, za, zb, za, zb, mat[:size] if side == "reduced" else mat, eps=0.5, axis=axis,
         )
     assert len(tuner.cache) == 2
