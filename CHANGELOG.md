@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Tune the plan-matrix and HVP kernels separately for row scaling, `use_exp2`, `allow_tf32` and
+  single-point clouds. A configuration tuned for one variant could be reused for another and
+  exceed the GPU's shared memory.
+
 ## 0.4.2
 
 ### FlashSinkhorn 2

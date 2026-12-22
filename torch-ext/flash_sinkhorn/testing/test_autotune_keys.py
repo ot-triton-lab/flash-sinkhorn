@@ -1,0 +1,76 @@
+"""A tuned configuration must not be reused by a different compiled variant."""
+import pytest
+import torch
+
+from flash_sinkhorn.kernels import apply_flash, apply_ott
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required.")
+
+
+def _clouds(n=256, d=3):
+    gen = torch.Generator().manual_seed(0)
+    x, y, mat = (torch.randn(n, d, generator=gen).cuda() for _ in range(3))
+    return x, y, mat, torch.zeros(n, device="cuda")
+
+
+def _plan_mat(x, y, mat, zero, *, axis=1, scale=None, use_exp2=True, allow_tf32=False, **blocks):
+    log_w = zero - torch.log(torch.tensor(float(len(zero))))
+    return apply_flash.apply_plan_mat_flashstyle(
+        x, y, -(x**2).sum(1), -(y**2).sum(1), log_w, log_w, mat, eps=0.5, axis=axis,
+        scale=scale, use_exp2=use_exp2, allow_tf32=allow_tf32, **blocks,
+    )
+
+
+def test_scaled_and_unscaled_products_are_tuned_apart(monkeypatch):
+    tuner = apply_flash._apply_plan_axis1_mat_flashstyle_kernel_autotune
+    monkeypatch.setattr(tuner, "cache", {})
+    x, y, mat, zero = _clouds()
+    scale = torch.linspace(0.5, 2.0, len(y), device="cuda")
+    _plan_mat(x, y, mat, zero)
+    out = _plan_mat(x, y, mat, zero, scale=scale)
+    assert len(tuner.cache) == 2
+    torch.testing.assert_close(
+        out, _plan_mat(x, y, mat * scale[:, None], zero, block_m=32, block_n=32, block_k=16),
+        rtol=1e-5, atol=1e-6,
+    )
+
+
+@pytest.mark.parametrize("change", [{"use_exp2": False}, {"allow_tf32": True}])
+@pytest.mark.parametrize("kernel", ["axis1", "axis0", "mat5"])
+def test_arithmetic_variants_are_tuned_apart(monkeypatch, kernel, change):
+    tuner = {
+        "axis1": apply_flash._apply_plan_axis1_mat_flashstyle_kernel_autotune,
+        "axis0": apply_flash._apply_plan_axis0_mat_flashstyle_kernel_autotune,
+        "mat5": apply_ott._mat5_axis1_kernel_autotune,
+    }[kernel]
+    monkeypatch.setattr(tuner, "cache", {})
+    x, y, mat, zero = _clouds()
+    for options in ({"use_exp2": True, "allow_tf32": False}, change):
+        if kernel == "mat5":
+            apply_ott.mat5_sqeuclid(x, y, zero, zero, mat, eps=0.5, **options)
+        else:
+            _plan_mat(x, y, mat, zero, axis=int(kernel[-1]), **options)
+    assert len(tuner.cache) == 2
+
+
+@pytest.mark.parametrize("kernel", ["axis1", "axis0", "mat5"])
+def test_single_point_clouds_are_tuned_apart(monkeypatch, kernel):
+    """Triton compiles a size of 1 as a constant, so its shared memory use differs."""
+    tuner = {
+        "axis1": apply_flash._apply_plan_axis1_mat_flashstyle_kernel_autotune,
+        "axis0": apply_flash._apply_plan_axis0_mat_flashstyle_kernel_autotune,
+        "mat5": apply_ott._mat5_axis1_kernel_autotune,
+    }[kernel]
+    monkeypatch.setattr(tuner, "cache", {})
+    x, y, mat, zero = _clouds()
+    for size in (1, 2):
+        small, z = y[:size], zero[:size]
+        if kernel == "mat5":
+            apply_ott.mat5_sqeuclid(x, small, zero, z, mat, eps=0.5)
+            continue
+        axis = int(kernel[-1])
+        a, b, za, zb = (x, small, zero, z) if axis == 1 else (small, x, z, zero)
+        apply_flash.apply_plan_mat_flashstyle(
+            a, b, za, zb, za, zb, mat[:size], eps=0.5, axis=axis,
+        )
+    assert len(tuner.cache) == 2
