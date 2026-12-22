@@ -272,31 +272,47 @@ def solve_target(plan, r, c, w, omega, h, *, k=40, max_iter=300, rtol=1e-6, atol
         z = u / root
         return (diagonal * z - plan.coupling(z, r)) / root
 
-    def accurate(u):
-        z = u / root
+    def centered(z):
         out = omega * w * z
         for _, flux in plan.row_flux(z, r):
             out.add_(flux.sum(0))
         return out / root
 
+    def accurate(u):
+        return centered(u / root)
+
     def solve(operator, **options):
         return conjugate_gradient(lambda v: pre.project(operator(pre.project(v))), pre.project(rhs),
                                   preconditioner=pre, check_preconditioner=True, **options)
 
-    rhs = h / root
-    single = int(plan.active_y.sum()) == 1
-    u, info = solve(normalized, max_iter=max_iter, rtol=rtol, atol=atol)
-    limit = max(atol, rtol * info.cg_initial_residual)
+    raw = h / root
+    # Keep squares in the CG norms and dot products within FP64 range.
+    # Powers of two preserve the ordinary significand and the projection.
+    peak, active, beta = torch.stack((raw.abs().amax(), plan.active_y.sum(), (c / w).amax())).tolist()
+    exponent = math.frexp(peak)[1]
+    scale = math.ldexp(1., exponent - 1) if abs(exponent) > 256 else 1.
+    rhs = raw / scale
+    # With one free direction or one iteration, avoid a restart. Otherwise
+    # use the shift as a lower bound and estimate the subtraction error.
+    fast = active > 2 and max_iter > 1 and rtol * omega > torch.finfo(w.dtype).eps * beta
+    u, info = solve(normalized if fast else accurate, max_iter=max_iter,
+                    rtol=rtol, atol=atol / scale)
+    limit = max(atol / scale, rtol * info.cg_initial_residual)
+
+    def check(u):
+        z = (u / root) * scale
+        error = (raw - centered(z)) / scale
+        peak = error.abs().amax()
+        norm = (error / torch.where(peak > 0, peak, 1.)).norm() * peak
+        return z, float(norm)
+
     u = pre.project(u)
-    residual = float((rhs - accurate(u)).norm())
-    # Nearly deterministic rows cancel almost all digits of the fast product, which
-    # can then confirm a wrong solution. Continue with the centered product.
-    if not residual <= limit and not single and info.cg_iters < max_iter and bool(torch.isfinite(u).all()):
+    z, residual = check(u)
+    if fast and not (residual <= limit) and info.cg_iters < max_iter and bool(torch.isfinite(u).all()):
         v, more = solve(accurate, x0=u, max_iter=max_iter - info.cg_iters, rtol=0., atol=limit)
-        v = pre.project(v)
         info = replace(more, cg_iters=info.cg_iters + more.cg_iters, cg_initial_residual=info.cg_initial_residual)
-        u, residual = v, float((rhs - accurate(v)).norm())
-    # One active target leaves nothing to solve, only rounding in h.
-    converged = not info.breakdown and math.isfinite(residual) and (
-        residual <= limit or (single and info.cg_converged))
-    return u / root, replace(info, cg_converged=converged, cg_residual=residual), pre
+        z, residual = check(pre.project(v))
+    initial, final = info.cg_initial_residual * scale, residual * scale
+    converged = (not info.breakdown and math.isfinite(initial) and math.isfinite(final)
+                 and (residual <= limit or (active == 1 and info.cg_converged)))
+    return z, replace(info, cg_converged=converged, cg_initial_residual=initial, cg_residual=final), pre

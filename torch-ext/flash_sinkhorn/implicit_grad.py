@@ -326,9 +326,12 @@ def _implicit_from_plan(plan, grad_f, grad_g, dtype, tau2, topk, mass, max_cg_it
     lambda_g, info, pre = solve_target(plan, r, c, w, eps * tau2, h, k=topk, max_iter=max_cg_iter,
                                        rtol=cg_rtol, atol=cg_atol * eps)
     # The edge weights P_ij (lambda_f_i + lambda_g_j) sum to eps * grad_f_i.
-    grad_x = x * grad_f[:, None]
+    # Remove the common target offset using the prescribed row sums.
+    origin = .5 * y.amin(0) + .5 * y.amax(0)
+    centered_y = y - origin
+    grad_x = (x - origin) * grad_f[:, None]
     for i, flux in plan.row_flux(lambda_g, r, eps * grad_f):
-        grad_x[i].sub_((flux @ y) / eps)
+        grad_x[i].sub_((flux @ centered_y) / eps)
     grad_x.mul_(2 * cost_scale)
     return grad_x.to(dtype), ImplicitGradInfo(info.cg_converged, info.cg_iters, info.cg_residual / eps,
                                               pre.degree, pre.fallback)

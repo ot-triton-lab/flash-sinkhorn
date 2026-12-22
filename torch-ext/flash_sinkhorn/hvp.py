@@ -19,7 +19,7 @@ __all__ = [
 from .cg import CGInfo, conjugate_gradient
 from .kernels._schur import TiledFP64Plan, TransportPlan, device_cg
 from .kernels._topk import FP64Plan, topk_preconditioner
-from .kernels._common import log_weights
+from .kernels._common import log_weights, validate_iterations
 # Import FlashSinkhorn for the solver (no longer using deprecated geomloss module)
 from .kernels.sinkhorn_flashstyle_sqeuclid import (
     sinkhorn_flashstyle_symmetric,
@@ -284,8 +284,8 @@ def hvp_x_sqeuclid_from_potentials(
         raise ValueError("shift_mode must be raw or mass.")
     if (mode == "topk" or shift_mode == "mass") and not (rho_x is None and rho_y is None):
         raise ValueError("Top-k preconditioning and mass-weighted shifts require balanced transport.")
-    if mode == "topk" and int(topk) < 1:
-        raise ValueError("topk must be positive.")
+    if mode == "topk":
+        validate_iterations(topk, "topk")
     if mode == "auto" and (backend != "streaming" or rho_x is not None or rho_y is not None or tau2 == 0):
         mode = "none"
     if backend in ("batched", "compiled") and (mode != "none" or cg_stabilise_every):
@@ -533,7 +533,6 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     # - lambda_indef=1.0: full Hessian (may have negative eigenvalues)
     # - lambda_indef<1.0: reduce indefinite contribution to improve conditioning
     # - lambda_indef=0.0: PSD-only (Gauss-Newton-like, but poor approximation)
-    PSD_part = RTz / eps_f + Mat1
     indefinite_part = Mat2 + Mat3 + Mat4 + Mat5
 
     info = HvpInfo(
@@ -550,6 +549,11 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
         topk_fallback=sparse.fallback if mode == "topk" else "",
     )
 
+    if mode == "topk" and not return_components:
+        # Cancel the cost moments before adding the diagonal term.
+        return (RTz / eps_f + lambda_indef * indefinite_part) + Mat1, info
+
+    PSD_part = RTz / eps_f + Mat1
     if return_components:
         # Return components separately for efficient damping sweep
         # Caller can combine as: hvp = PSD_part + lambda_indef * indefinite_part

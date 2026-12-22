@@ -547,6 +547,8 @@ class SamplesLoss(torch.nn.Module):
         self.hvp_use_preconditioner = bool(hvp_use_preconditioner)
         if hvp_shift_mode not in ("raw", "mass"):
             raise ValueError("hvp_shift_mode must be raw or mass.")
+        if self.hvp_use_preconditioner and self.hvp_preconditioner.lower() == "topk":
+            validate_iterations(hvp_topk, "hvp_topk")
         self.hvp_shift_mode, self.hvp_topk = str(hvp_shift_mode), int(hvp_topk)
 
         self.register_buffer("label_cost_matrix", label_cost_matrix, persistent=False)

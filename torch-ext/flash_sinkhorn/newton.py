@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from numbers import Integral
 from typing import Optional, Tuple
 
 import torch
@@ -46,34 +47,62 @@ class NewtonInfo:
     reason: str = ""
 
 
+class _NewtonPlan(FP64Plan):
+    """Reuse the row normalization that produced the current column sums."""
+
+    def __init__(self, point, x, y, eps, cost_scale):
+        super().__init__(x, y, point.f, point.g, eps=eps, cost_scale=cost_scale,
+                         cache=False, P=point.P)
+        self.point = point
+
+    def tiles(self):
+        if self.P is not None:
+            yield from super().tiles()
+            return
+        for i, logp in self.point.log_rows(self.x, self.y):
+            yield i, slice(None), logp.exp_()
+
+
 class _Point:
     """Row-balanced plan at g with source potentials and column sums."""
 
     def __init__(self, x, y, a, b, g, eps, cost_scale, store):
-        self.g, log_b = g, b.log()
         n, m = len(x), len(y)
-        step = max(1, FP64Plan._TILE_ENTRIES // m)
-        x2, y2 = cost_scale * x.square().sum(1), cost_scale * y.square().sum(1)
-        bias = (g - y2) / eps + log_b
-        f, log_c = torch.empty_like(a), torch.full_like(b, -torch.inf)
-        P = x.new_empty((n, m)) if store else None
-        for start in range(0, n, step):
-            i = slice(start, start + step)
-            logits = (x[i] @ y.T).mul_(2 * cost_scale / eps).add_(bias).sub_(x2[i, None] / eps)
-            norm = torch.logsumexp(logits, 1)
-            f[i] = -eps * norm
-            logits.sub_(norm[:, None]).add_(a[i].log()[:, None])
-            log_c = torch.logaddexp(log_c, torch.logsumexp(logits, 0))
+        self.g = g
+        self.dot_scale = 2 * cost_scale / eps
+        self.x2 = cost_scale * x.square().sum(1) / eps
+        self.y2 = cost_scale * y.square().sum(1) / eps
+        self.bias = g / eps
+        self.log_b = b.log()
+        self.log_a = a.log()
+        self.peak, self.norm = torch.empty_like(a), torch.empty_like(a)
+        log_c = torch.full_like(b, -torch.inf)
+        self.P = x.new_empty((n, m)) if store else None
+        for i, logp in self.log_rows(x, y, initialize=True):
+            log_c = torch.logaddexp(log_c, torch.logsumexp(logp, 0))
             if store:
-                P[i] = logits.exp_()
-        self.f, self.log_c, self.c, self.P = f, log_c, log_c.exp(), P
+                self.P[i] = logp.exp_()
+        self.f = -eps * (self.peak + self.norm)
+        self.log_c, self.c = log_c, log_c.exp()
         self.r = b - self.c
-        finite = torch.isfinite(f).all() & torch.isfinite(g).all()
+        finite = torch.isfinite(self.f).all() & torch.isfinite(g).all()
         self.error = float(self.r.abs().sum().masked_fill(~finite, torch.inf))
 
+    def log_rows(self, x, y, *, initialize=False):
+        step = max(1, FP64Plan._TILE_ENTRIES // len(y))
+        for start in range(0, len(x), step):
+            i = slice(start, start + step)
+            logits = (x[i] @ y.T).mul_(self.dot_scale).sub_(self.y2).sub_(self.x2[i, None]).add_(self.bias)
+            # Subtract the peak and the small log normalizer separately.
+            if initialize:
+                self.peak[i] = logits.amax(1)
+            logits.sub_(self.peak[i, None]).add_(self.log_b)
+            if initialize:
+                self.norm[i] = torch.logsumexp(logits, 1)
+            yield i, logits.sub_(self.norm[i, None]).add_(self.log_a[i, None])
+
     def plan(self, x, y, a, b, eps, cost_scale):
-        return FP64Plan(x, y, self.f + eps * a.log(), self.g + eps * b.log(),
-                        eps=eps, cost_scale=cost_scale, cache=False, P=self.P)
+        return _NewtonPlan(self, x, y, eps, cost_scale)
 
 
 def _normalize(w):
@@ -86,17 +115,30 @@ def _normalize(w):
     return w / total
 
 
+def _split_scale(cost_scale):
+    # scale**2 <= cost_scale, with a remaining factor in [1, 4).
+    scale = math.ldexp(1., (math.frexp(cost_scale)[1] - 1) // 2)
+    return scale, cost_scale / scale / scale
+
+
 def _cost_tiles(x, y, cost_scale):
-    """Costs from coordinate differences of the original clouds, in whole-row blocks."""
-    # Move a power of two into the coordinates before squaring for extreme scales.
-    scale = math.ldexp(1., math.frexp(cost_scale)[1] // 2)
-    factor = cost_scale / scale / scale
-    x, y = x * scale, y * scale
-    step = max(1, FP64Plan._TILE_ENTRIES // len(y))
-    for start in range(0, len(x), step):
-        i = slice(start, start + step)
-        dist = torch.cdist(x[i], y, compute_mode="donot_use_mm_for_euclid_dist")
-        yield i, slice(None), dist.square_().mul_(factor)
+    """Sum squared differences directly, bounding the feature workspace."""
+    scale, factor = _split_scale(cost_scale)
+    if scale < 1.:
+        x, y, scale = x * scale, y * scale, 1.
+    pairs = max(1, min(FP64Plan._TILE_ENTRIES, 2 * FP64Plan._TILE_ENTRIES // x.shape[1]))
+    cols = min(len(y), pairs)
+    rows = pairs // cols
+    for start in range(0, len(x), rows):
+        i = slice(start, start + rows)
+        for offset in range(0, len(y), cols):
+            j = slice(offset, offset + cols)
+            delta = x[i, None] - y[None, j]
+            if scale != 1.:
+                delta.mul_(scale)
+            cost = delta.square_().sum(-1).mul_(factor)
+            del delta
+            yield i, j, cost
 
 
 def _all_pairs_l1(x, y, a, b, f, g, eps, cost_scale):
@@ -175,7 +217,9 @@ def sinkhorn_newton(
     """
     if x.ndim != 2 or y.ndim != 2 or x.shape[1] != y.shape[1] or min(*x.shape, len(y)) == 0:
         raise ValueError("Expected nonempty clouds with a common feature dimension.")
-    if preconditioner not in ("topk", "jacobi") or int(topk) < 1:
+    if any(isinstance(v, bool) or not isinstance(v, Integral) for v in (sweeps, max_steps, topk)):
+        raise ValueError("sweeps, max_steps and topk must be integers.")
+    if preconditioner not in ("topk", "jacobi") or topk < 1:
         raise ValueError("Use topk or jacobi with a positive topk.")
     if not all(math.isfinite(v) and v > 0 for v in (eps, cost_scale, tol)) or sweeps < 0 or max_steps < 0:
         raise ValueError("eps, cost_scale and tol must be positive, sweeps and max_steps nonnegative.")
@@ -189,12 +233,16 @@ def sinkhorn_newton(
     keep_x, keep_y = a > 0, b > 0
     xa, ya, wa, wb = X[keep_x], Y[keep_y], a[keep_x], b[keep_y]
     # Use the original coordinates for verification and zero-mass extensions.
-    center = .5 * (wa @ xa) + .5 * (wb @ ya)
-    xs, ys = xa - center, ya - center
+    scale, factor = _split_scale(cost_scale)
+    xs, ys = (xa * scale, ya * scale) if scale < 1. else (xa, ya)
+    center = .5 * (wa @ xs) + .5 * (wb @ ys)
+    xs, ys = xs - center, ys - center
+    if scale > 1.:
+        xs, ys = xs * scale, ys * scale
     store = fits_in_memory(x.device, len(xs) * len(ys), copies=2)
 
     def at(g):
-        return _Point(xs, ys, wa, wb, g, eps, cost_scale, store)
+        return _Point(xs, ys, wa, wb, g, eps, factor, store)
 
     def check(p):
         return _all_pairs_l1(xa, ya, wa, wb, p.f, p.g, eps, cost_scale)
@@ -222,7 +270,7 @@ def sinkhorn_newton(
             reason = "step limit"
             break
         # solve_target removes the sqrt(wb) component before unscaling.
-        step, cg, pre = solve_target(point.plan(xs, ys, wa, wb, eps, cost_scale), wa, point.c, wb, omega,
+        step, cg, pre = solve_target(point.plan(xs, ys, wa, wb, eps, factor), wa, point.c, wb, omega,
                                      eps * point.r, k=topk if preconditioner == "topk" else 1,
                                      max_iter=MAX_CG, rtol=FORCING)
         inner += cg.cg_iters
@@ -238,10 +286,14 @@ def sinkhorn_newton(
             ascent = float(wa @ (trial.f - point.f) + wb @ (trial.g - point.g))
             if (trial.error < point.error and math.isfinite(ascent) and math.isfinite(noise)
                     and ascent >= ARMIJO * t * slope - noise):
-                accepted = True
-                break
+                if verified is None:
+                    verified = check(point)
+                candidate = check(trial)
+                if candidate < point.error and candidate < verified:
+                    accepted = True
+                    break
         if accepted:
-            point, verified, steps = trial, None, steps + 1
+            point, verified, steps = trial, candidate, steps + 1
             updated = omega / 2 if halvings == 0 else 2 * omega
             omega = min(SHIFT_MAX, max(SHIFT_MIN, updated))
         else:
