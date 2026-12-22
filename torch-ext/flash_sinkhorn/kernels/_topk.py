@@ -1,11 +1,11 @@
 """Top-k Chebyshev preconditioning of the target Schur system, in FP64.
 
 The normalized system is ``A = D_w^-1/2 (D_c - P^T D_r^-1 P + omega D_w) D_w^-1/2``
-on the complement of ``sqrt(w)``. The preconditioner keeps the exact diagonal of A
-and approximates the off-diagonal overlaps from the k largest entries of each plan
-row. Products and residuals of the solve keep the full plan. An isolated target has
-a Schur diagonal far below its mass, which FP32 subtraction can round to zero, so
-every quantity here is accumulated in FP64.
+on the complement of ``sqrt(w)``. The preconditioner keeps the exact diagonal for its
+own shift (1e-5 when omega is zero, otherwise omega) and approximates the off-diagonal
+overlaps from the k largest entries of each plan row. Products and residuals of the
+solve keep the full plan. An isolated target has a Schur diagonal far below its mass,
+which FP32 subtraction can round to zero, so every quantity here is accumulated in FP64.
 """
 
 from __future__ import annotations
@@ -54,11 +54,19 @@ class FP64Plan(TiledFP64Plan):
         self.f_shift = self.f - self.cost_scale * self.x.square().sum(1)
         self.g_shift = self.g - self.cost_scale * self.y.square().sum(1)
         self.P = P
+        self.auto_cache = P is None and cache is None
         if P is None and (fits_in_memory(x.device, len(x) * len(y)) if cache is None else cache):
-            stored = self.x.new_empty((len(x), len(y)))
-            for i, _, tile in self.tiles():
-                stored[i] = tile
-            self.P = stored
+            try:
+                self.P = self._materialize()
+            except torch.cuda.OutOfMemoryError:
+                if not self.auto_cache:
+                    raise
+
+    def _materialize(self):
+        stored = self.x.new_empty((len(self.x), len(self.y)))
+        for i, _, tile in self.tiles():
+            stored[i] = tile
+        return stored
 
     def tiles(self):
         every = slice(0, len(self.y))
@@ -205,7 +213,7 @@ def topk_preconditioner(plan, r, c, w, omega, *, k=40):
     if not all(map(math.isfinite, bounds)) or not 0 <= radius < 1:
         return TopKPreconditioner(gauge, inv_sqrt, fallback="invalid spectral bound")
     if radius <= DEGENERATE_INTERVAL:
-        return TopKPreconditioner(gauge, inv_sqrt)
+        return TopKPreconditioner(gauge, inv_sqrt, fallback="degenerate interval")
     degree = next((j for j in range(1, MAX_DEGREE) if _chebyshev_residual(j, radius) <= TARGET_RESIDUAL),
                   MAX_DEGREE)
     coefficients = _inverse_coefficients(degree, radius)

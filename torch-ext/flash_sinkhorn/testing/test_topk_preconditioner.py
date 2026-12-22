@@ -172,7 +172,16 @@ def test_first_step_uses_the_preconditioner(monkeypatch):
         def spy(p):
             first.append(p.clone())
             return matvec(p)
+        apply = kwargs["preconditioner"]
+        calls = []
+
+        def observe(v):
+            calls.append(v.clone())
+            return apply(v)
+
+        kwargs["preconditioner"] = observe
         out = original(spy, rhs, **kwargs)
+        torch.testing.assert_close(calls[0], rhs)
         seen.append((rhs, first[0], out[0]))
         return out
 
@@ -181,8 +190,31 @@ def test_first_step_uses_the_preconditioner(monkeypatch):
                                              max_cg_iter=1, cg_rtol=0., cg_atol=0.)
     assert info.topk_degree > 0 and not info.topk_fallback
     (h, direction, step), = seen
-    plan = FP64Plan(x, y, f, g, eps=.1)
-    expected = topk_preconditioner(plan, r, c, c, 0., k=4)(h)
+    Q = torch.eye(len(c), dtype=P.dtype) - e[:, None] * e
+    F = P * (2 * (x[:, None] - y) * v[:, None]).sum(-1)
+    b = Q @ ((F.sum(0) - P.T @ (F.sum(1) / r)) / c.sqrt())
+    b = b / b.norm()
+    torch.testing.assert_close(h, b, rtol=1e-9, atol=1e-12)
+    J = A.diag() + 1e-5
+    idx = P.argsort(dim=1, descending=True)[:, :4]
+    kept = torch.zeros_like(P).scatter_(1, idx, P.gather(1, idx))
+    K = kept.T @ (kept / r[:, None])
+    K.fill_diagonal_(0.)
+    z = (c * J).sqrt()
+    K = K / z / z[:, None]
+    upper = ((K @ z) / z).max().item()
+    for _ in range(20):
+        z = z + K @ z
+        z = z / z.norm()
+    radius = .98 * min(upper, ((K @ z) / z).max().item(), 1 / (1 + 1e-5))
+    a = math.acosh(1 / radius)
+    degree = next((j for j in range(1, 17) if math.cosh((j + 1) * a) >= 10), 16)
+    assert info.topk_degree == degree
+    lam, V = torch.linalg.eigh(K)
+    t = (.98 * lam / radius).clamp(-1, 1)
+    R = torch.cos((degree + 1) * t.acos()) / math.cosh((degree + 1) * a)
+    p = (1 - R) / (1 - .98 * lam)
+    expected = Q @ ((V @ (p * (V.T @ (b / J.sqrt())))) / J.sqrt())
     torch.testing.assert_close(direction, expected, rtol=1e-9, atol=1e-12)
     torch.testing.assert_close(step, expected * (h @ expected) / (expected @ A @ expected), rtol=1e-9, atol=1e-12)
 
@@ -276,3 +308,31 @@ def test_double_backward_and_inverse():
     _, info = inverse_hvp_x_sqeuclid_from_potentials(x.detach(), y, f, g, gr, eps=.5, preconditioner="topk",
                                                      max_outer_iter=3, autotune=False)
     assert "unconfirmed" not in info.diagnostic_msg
+
+
+def test_tiny_active_masses_are_rejected():
+    """Clamping them would report a converged product of the wrong sign."""
+    x = torch.tensor([[0.], [1.]], dtype=torch.float64)
+    r = x.new_tensor([1 - 1e-11, 1e-11])
+    v = x.new_tensor([[0.], [1e11]])
+    for mode in ("none", "auto", "topk"):
+        with pytest.raises(ValueError, match="positive mass"):
+            hvp_x_sqeuclid_from_potentials(x, x[:1], r.log() + x[:, 0].square(), x.new_zeros(1), v, eps=1.,
+                                           cg_backend="dense", shift_mode="mass", preconditioner=mode)
+
+
+def test_mass_retry_keeps_the_fp32_iterate():
+    """The FP64 plan has other column sums, so the iterate must change coordinates."""
+    from flash_sinkhorn.kernels._schur import TransportPlan
+
+    gen = torch.Generator().manual_seed(4)
+    x = (torch.arange(20, dtype=torch.float64) - 9.5)[:, None]
+    y = x + .1 * x.sin()
+    a = torch.rand(20, dtype=torch.float64, generator=gen) + .1
+    g = x[:, 0].sin()
+    f = (a / a.sum()).log() - torch.logsumexp(g - (x - y.T).square(), 1)
+    v = torch.randn(20, 1, dtype=torch.float32, generator=gen)
+    plan = TransportPlan(x, y, f, g, eps=1., dense=True)
+    _, info = hvp_module._hvp_from_plan(plan, v, backend="streaming", mode="auto", mass_shift=True, rho_x=None,
+                                        rho_y=None, tau2=1e-5, max_cg_iter=34, cg_atol=0., cg_rtol=1e-8)
+    assert info.cg_converged and info.cg_fp64_iters > 0

@@ -32,19 +32,18 @@ _AUTO_FP32_STEPS = 64
 
 @dataclass(frozen=True)
 class HvpInfo:
-    """CG diagnostics in the units of the input equation.
+    """CG diagnostics in the coordinates of the final solve.
 
-    For the balanced Schur solve the convergence test compares the projected
-    residual with cg_tolerance. cg_initial_residual is the projected
-    starting norm. cg_residual and cg_relative_residual still describe
-    the full equation. No projection is used for other systems.
-    cg_iters includes both phases when auto retries, and cg_fp64_iters
-    counts only the retry. Residuals refer to the final solve, which uses
-    FP64 plan products even with allow_tf32=True when a retry occurs.
-    With shift_mode="mass" all residuals and the tolerance refer to the
-    system scaled by the inverse square roots of the target masses.
-    topk_degree and topk_fallback describe the "topk" preconditioner that was
-    built. Degree 0 is Jacobi scaling.
+    Mass shifts and unshifted Top-k divide the equation residual by the
+    square roots of the realized target masses. For balanced problems,
+    cg_initial_residual is the projected starting norm. cg_residual and
+    cg_relative_residual describe the full equation. With multiple active
+    targets, Top-k checks the full residual against cg_tolerance. Other
+    balanced solves check the projected residual. Relaxed solves do
+    not project. cg_iters includes both phases when auto retries. Only the
+    retry contributes to cg_fp64_iters, even when Top-k runs in FP64.
+    For Top-k, degree zero means projected Jacobi except for "invalid
+    diagonal", which uses the projector alone.
     """
     cg_converged: bool
     cg_iters: int
@@ -253,12 +252,15 @@ def hvp_x_sqeuclid_from_potentials(
         "topk" solves balanced systems in FP64 with a Chebyshev polynomial of
         the overlaps between targets, estimated from the ``topk`` largest entries
         of each plan row. It returns FP64 when A is FP64. It stores the plan when
-        that takes at most half of the free memory (or with cg_backend="dense")
-        and otherwise re-evaluates it in every iteration.
+        using cg_backend="dense" or if it fits within half the estimated
+        free CUDA memory. Automatic caching can fall back to recomputation.
     shift_mode : str
         "raw" adds eps * tau2 * I to the target Schur complement, "mass" adds
         eps * tau2 * diag(P.T 1). A raw shift perturbs small targets more.
-        Balanced transport only.
+        Mass shifts and Top-k require balanced transport and finite active
+        masses of at least max(1e-12, eps * 1e-10). With either mass shifts
+        or unshifted Top-k, CG uses inverse-square-root mass scaling.
+        cg_x0 is always supplied in physical target potential units.
     topk : int
         Entries kept per plan row for preconditioner="topk".
     cg_backend : str, optional
@@ -302,7 +304,16 @@ def hvp_x_sqeuclid_from_potentials(
         with torch.no_grad():
             plan = _plan or FP64Plan(x, y, f_hat, g_hat, eps=eps, cost_scale=cost_scale,
                                      cache=True if backend == "dense" else None)
-            *products, info = _hvp_from_plan(plan, A, **solve)
+            try:
+                *products, info = _hvp_from_plan(plan, A, **solve)
+            except torch.cuda.OutOfMemoryError:
+                if not plan.auto_cache or plan.P is None:
+                    raise
+                plan.P = None
+                products = None
+            # Leave the exception handler before retrying to release its traceback.
+            if products is None:
+                *products, info = _hvp_from_plan(plan, A, **solve)
         dtype = torch.float64 if A.dtype == torch.float64 else torch.float32
         return (*(part.to(dtype) for part in products), info)
     plan = TransportPlan(x, y, f_hat, g_hat, eps=eps, cost_scale=cost_scale, dense=backend == "dense",
@@ -315,7 +326,7 @@ def hvp_x_sqeuclid_from_potentials(
 def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol, cg_atol,
                    lambda_indef=1., return_components=False, cg_stabilise_every=0,
                    mode="none", precond_terms=3, cg_x0=None, previous_step=None,
-                   mass_shift=False, topk=40):
+                   mass_shift=False, topk=40, previous_root=None):
     x, y = plan.x, plan.y
     eps_f, cost_scale = plan.eps, plan.cost_scale
     if A.shape != x.shape or A.device != x.device:
@@ -329,8 +340,14 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     floor = max(1e-12, eps_f * 1e-10)
     diag_x = a_hat.clamp_min(floor) * (1. if rho_x is None else 1. + eps_f / rho_x)
     denom = b_hat.clamp_min(floor) * (1. if rho_y is None else 1. + eps_f / rho_y)
-    if mode == "topk" and bool(((a_hat < floor) & plan.active_x).any() | ((b_hat < floor) & plan.active_y).any()):
-        raise ValueError("Top-k preconditioning requires a plan with positive mass at every active point.")
+    if mode == "topk" or mass_shift:
+        bad_x = plan.active_x & (~torch.isfinite(a_hat) | (a_hat < floor))
+        bad_y = plan.active_y & (~torch.isfinite(b_hat) | (b_hat < floor))
+        if bool(bad_x.any() | bad_y.any() | ~plan.active_x.any() | ~plan.active_y.any()):
+            raise ValueError(
+                "Top-k and mass shifts require nonempty support and finite positive mass "
+                f"of at least {floor:g} at every active point."
+            )
     # Solve for u = root * z, where the mass-weighted shift is a multiple of I
     # and the constant mode becomes root. Without a shift both systems agree
     # and Top-k uses the masses as weights. None keeps the original variables.
@@ -363,7 +380,7 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
         def schur(v):
             return original(v / root) / root
 
-    # For balanced transport S 1 = eps*tau2 1 and the RHS sums to zero.
+    # In normalized coordinates the balanced constant mode is sqrt(w).
     # Project out roundoff in this mode, including the nullspace at tau2=0.
     active_count = plan.active_y.sum().clamp_min(1) if is_balanced else None
 
@@ -437,7 +454,13 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
         # Keep the FP32 iterate only when it improves the starting residual
         # and the change in residual is smaller than the FP32 residual itself.
         candidate, prior_error = previous_step
-        candidate = project(candidate.to(x.dtype))
+        candidate = candidate.to(x.dtype)
+        if previous_root is not None:
+            # u = D^(1/2) z, but a residual scales by D^(-1/2).
+            ratio = root / previous_root.to(x.dtype)
+            candidate = candidate * ratio
+            prior_error = project(prior_error.to(x.dtype) / ratio)
+        candidate = project(candidate)
         checked = project(rhs - schur(candidate))
         if bool((checked.norm() < init_norm) & ((checked - prior_error).norm() < prior_error.norm())):
             # Keep the tolerance relative to the original user-provided start.
@@ -467,8 +490,12 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
         discarded, full_norm = 0., norm
     relative = residual / full_norm if full_norm else (0. if residual == 0 else math.inf)
 
+    # FP32 leaves rounding along the constant mode that no iteration removes,
+    # so only the FP64 path is held to the full residual.
+    require_full = mode == "topk" and int(active_count) > 1
+    checked_residual = residual if require_full else solved_residual
     confirmed = (not cg_info.breakdown and math.isfinite(residual) and math.isfinite(tolerance)
-                 and solved_residual <= tolerance)
+                 and checked_residual <= tolerance)
     if mode == "auto" and not confirmed:
         # Rebuild both the RHS and the final contraction at the same higher
         # precision. Refining only z leaves cancellation in the returned HVP.
@@ -480,7 +507,7 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
                 max_cg_iter=max_cg_iter - cg_info.cg_iters, cg_atol=cg_atol, cg_rtol=cg_rtol,
                 lambda_indef=lambda_indef, return_components=return_components,
                 cg_stabilise_every=cg_stabilise_every, mode="schur", cg_x0=cg_x0, mass_shift=mass_shift,
-                previous_step=None if cg_info.breakdown else (z2, projected_error),
+                previous_step=None if cg_info.breakdown else (z2, projected_error), previous_root=root,
             )
         info = replace(refined, cg_iters=cg_info.cg_iters + refined.cg_iters,
                        cg_fp64_iters=refined.cg_iters)

@@ -218,7 +218,7 @@ They cannot enable double backward on FS2.
 | `hvp_cg_rtol` | `float` | `1e-6` | Relative tolerance for CG. |
 | `hvp_cg_atol` | `float` | `1e-6` | Absolute tolerance on the normalized Schur system after projection, when applicable. |
 | `hvp_preconditioner` | `str` | `"auto"` | Automatic FP64 retry for difficult balanced solves. Choose `"none"`, `"jacobi"` or `"neumann"` for FP32 only, or `"topk"` for a sparse Chebyshev preconditioner in FP64 (see below). |
-| `hvp_shift_mode` | `str` | `"raw"` | `"raw"` adds `eps * hvp_tau2` to every diagonal entry of the target Schur complement. `"mass"` multiplies it by the target mass, which perturbs small targets less. Balanced OT only. |
+| `hvp_shift_mode` | `str` | `"raw"` | For balanced OT, `"raw"` adds `eps * hvp_tau2` to the target Schur diagonal. `"mass"` multiplies this shift by each realized target mass and requires balanced OT. Relaxed problems ignore the raw shift. |
 | `hvp_topk` | `int` | `40` | Entries kept per plan row by `hvp_preconditioner="topk"`. |
 
 With `"auto"`, the FP64 retry is available for balanced streaming HVPs with positive
@@ -240,13 +240,19 @@ from the original guess. The tolerance still uses the original guess evaluated i
 final precision. The output stays FP32. A retry can be substantially slower. To disable
 it, set `hvp_preconditioner="none"` or `hvp_use_preconditioner=False`.
 
-`"topk"` keeps the exact diagonal of the Schur complement and approximates its off-diagonal
-overlaps from the `hvp_topk` largest plan entries of each row. The full plan still defines the
-products and residuals, so the choice of `hvp_topk` affects the iteration count and not the system being
-solved. The whole solve runs in FP64. It stores the `n x m` plan when that takes at most half of
-the free GPU memory and otherwise re-evaluates it in every iteration, which is slow for large clouds.
-`HvpInfo.topk_degree` reports the polynomial degree, where 0 means Jacobi scaling, and
-`HvpInfo.topk_fallback` gives the reason when the sparse part was rejected.
+`"topk"` approximates off-diagonal overlaps from up to `hvp_topk` entries per row.
+It uses the full diagonal with the chosen shift, or a preconditioner-only shift of
+`1e-5` at zero system shift. All products and residuals use the full plan.
+Both `"topk"` and mass shifts require balanced OT and finite active masses of at
+least `max(1e-12, eps * 1e-10)`. Zero weights use inactive sites.
+
+Top-k runs the Schur solve in FP64. The low-level HVP and components are FP64
+for FP64 directions and FP32 otherwise. Streaming caches the plan if it uses at
+most half the estimated free CUDA memory and can retry without the cache after
+an allocation failure. Dense always materializes the plan. In the Top-k HVP
+diagnostics, degree zero means projected Jacobi unless `topk_fallback` is
+`"invalid diagonal"`, which selects the projector. Width one selects Jacobi
+directly. A degenerate interval sets `topk_fallback="degenerate interval"`.
 
 Hessian-vector products (a double backward) are supported with respect to `x` for the raw OT cost, with `y` and the
 weights fixed, `debias=False` and no active label cost; the loss may enter a nonlinear function (`loss ** 2`, ...).
@@ -254,7 +260,7 @@ A `y` that requires a gradient, `debias=True` or an active label cost raises `No
 derivatives involving the weights, and third derivatives, are not supported and not all of them are caught. The
 product assumes converged potentials. For balanced problems `hvp_tau2` regularizes the linear solve and biases the
 product. Relaxed marginals ignore it. A `RuntimeWarning` reports a missed tolerance on the
-recomputed residual of the system being solved, after projection for balanced problems. Meeting it does not certify the product: ill-conditioned
+recomputed residual as described under potential and derivative conventions. Meeting it does not certify the product: ill-conditioned
 balanced problems (weakly coupled clusters, wide clouds at small `eps`) can have large errors, and lowering
 `hvp_tau2` can make them worse.
 
@@ -369,8 +375,13 @@ The low-level HVP accepts one `cg_backend` from `streaming` (default), `dense`,
 matrix precision settings. Disable global CUDA matmul TF32 for strict FP32.
 The legacy selectors remain mutually exclusive. The old fused selector
 runs two ordered kernels to avoid a grid-wide spin barrier. Choose streaming
-or dense for Jacobi or Neumann PCG and residual restarts. The Schur solve
-uses the mean-zero subspace on active targets for balanced problems.
+or dense for Jacobi, Neumann or Top-k PCG and residual restarts.
+With `shift_mode="mass"` or with `preconditioner="topk"` at `tau2=0`, let
+`c` be the realized column sums on active targets. For physical target
+potential `z`, CG solves for `sqrt(c) * z` orthogonal to `sqrt(c)`.
+All reported residuals and tolerances use the equation divided by `sqrt(c)`.
+Supply `cg_x0` in physical units. Other balanced solves use the ordinary
+mean-zero subspace on active targets.
 
 - `cg_residual` and `cg_relative_residual` report the full equation's residual norm
   and its ratio to the original right-hand-side norm.
@@ -380,8 +391,9 @@ uses the mean-zero subspace on active targets for balanced problems.
   `cg_discarded_residual` is the norm of the removed component. For relaxed systems
   there is no projection and the discarded norm is zero.
 - `cg_tolerance` is the larger of `cg_atol` times the projected right-hand-side norm
-  and `cg_rtol` times the projected starting residual norm. The convergence check
-  uses `cg_projected_residual`. A balanced problem with a single active target has
+  and `cg_rtol` times the projected starting residual norm. Top-k
+  with multiple active targets checks `cg_residual`. Other balanced solves check
+  `cg_projected_residual`. A balanced problem with a single active target has
   a zero-dimensional solve, even if the raw equation contains rounding error.
 - `cg_iters` counts all iterations within the original budget. `cg_fp64_iters`
   counts those spent on the optional retry. Residuals describe the final solve.
