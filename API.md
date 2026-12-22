@@ -439,6 +439,9 @@ five ordinary sweeps precede up to 60 accepted steps. Choose `preconditioner="to
 satisfy Armijo ascent within an FP64 rounding allowance. A tiny computed dual decrease
 can therefore pass. The returned `info.marginal_l1` is the larger of the two marginal
 L1 errors recomputed over all pairs. Check `info.converged` before using the potentials.
+FP64 rounding limits this check: costs of size `C` leave an uncertainty of about `2e-16 * C / eps`
+in the marginal error, so keep `tol` above that. The same limit applies to very small `cg_rtol`
+in Top-k HVPs and implicit gradients.
 
 On failure, `info.reason` reports `nonfinite starting point`, `step limit`,
 `no acceptable step` or `final check`. Rejected trials leave the current iterate unchanged.
