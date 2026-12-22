@@ -20,6 +20,7 @@ from typing import Optional, Tuple
 import torch
 
 from .cg import conjugate_gradient
+from .kernels._topk import FP64Plan, solve_target
 from .kernels.sinkhorn_triton_apply_sqeuclid import (
     apply_plan_vec_flashstyle,
     apply_plan_mat_flashstyle,
@@ -31,6 +32,8 @@ class ImplicitGradInfo:
     cg_converged: bool
     cg_iters: int
     cg_residual: float
+    topk_degree: int = 0
+    topk_fallback: str = ""
 
 
 def _check_gauge(grad_f, grad_g):
@@ -61,6 +64,9 @@ def implicit_grad_x_from_potentials(
     allow_tf32: bool = False,
     use_exp2: bool = True,
     autotune: bool = True,
+    preconditioner: str = "none",
+    topk: int = 40,
+    shift_mode: str = "raw",
 ) -> Tuple[torch.Tensor, ImplicitGradInfo]:
     """Compute implicit gradient ∂L/∂x via IFT. Balanced OT only.
 
@@ -90,6 +96,16 @@ def implicit_grad_x_from_potentials(
         Scaling for squared Euclidean cost. 1.0 = ||x-y||^2, 0.5 = ||x-y||^2/2 (GeomLoss).
     tau2 : float
         Tikhonov regularization for numerical stability
+    preconditioner : str
+        "none", or "topk" to solve in FP64 with the sparse Chebyshev preconditioner
+        of ``hvp_x_sqeuclid_from_potentials``. "topk" also runs on the CPU, and
+        returns FP64 when grad_f and grad_g are FP64.
+    topk : int
+        Entries kept per plan row by "topk".
+    shift_mode : str
+        "raw" adds eps * tau2 * I to the target system. With "topk", "mass" can add
+        eps * tau2 * diag(P.T 1) instead. The residual then refers to the equation
+        divided by the square roots of the target masses, as it does for tau2=0.
 
     Returns
     -------
@@ -117,7 +133,11 @@ def implicit_grad_x_from_potentials(
     """
     if x.ndim != 2 or y.ndim != 2:
         raise ValueError("x, y must be 2D tensors.")
-    if not x.is_cuda:
+    if preconditioner not in ("none", "topk") or shift_mode not in ("raw", "mass") or int(topk) < 1:
+        raise ValueError("Use preconditioner none or topk, shift_mode raw or mass, and a positive topk.")
+    if preconditioner != "topk" and shift_mode == "mass":
+        raise ValueError('shift_mode="mass" requires preconditioner="topk".')
+    if not x.is_cuda and preconditioner != "topk":
         raise ValueError("CUDA required.")
 
     n, d = x.shape
@@ -135,6 +155,9 @@ def implicit_grad_x_from_potentials(
     if grad_f.shape != (n,) or grad_g.shape != (m,):
         raise ValueError("Provide one upstream derivative per potential.")
     _check_gauge(grad_f, grad_g)
+    if preconditioner == "topk":
+        return _implicit_grad_topk(x, y, f_hat, g_hat, grad_f, grad_g, log_a, log_b, eps_f, cost_scale, tau2,
+                                   int(topk), shift_mode == "mass", max_cg_iter, cg_rtol, cg_atol)
     grad_f, grad_g = grad_f.float(), grad_g.float()
 
     def apply_P(vec_m: torch.Tensor) -> torch.Tensor:
@@ -255,6 +278,34 @@ def implicit_grad_x_from_potentials(
     )
 
 
+@torch.no_grad()
+def _implicit_grad_topk(x, y, f_hat, g_hat, grad_f, grad_g, log_a, log_b, eps, cost_scale, tau2, topk, mass,
+                        max_cg_iter, cg_rtol, cg_atol):
+    """The same target-side elimination in FP64, multiplied by eps."""
+    dtype = torch.float64 if grad_f.dtype == grad_g.dtype == torch.float64 else torch.float32
+    x, y, f_hat, g_hat, grad_f, grad_g, log_a, log_b = (
+        t.double() for t in (x, y, f_hat, g_hat, grad_f, grad_g, log_a, log_b))
+    # FlashStyle potentials lack the squared norms and the log weights.
+    plan = FP64Plan(x, y, f_hat + cost_scale * x.square().sum(1) + eps * log_a,
+                    g_hat + cost_scale * y.square().sum(1) + eps * log_b, eps=eps, cost_scale=cost_scale)
+    r, c = plan.apply(torch.ones_like(g_hat), 1), plan.apply(torch.ones_like(f_hat), 0)
+    if not ((torch.isfinite(r) & (r > 0)).all() & (torch.isfinite(c) & (c > 0)).all()):
+        raise ValueError("Implicit gradients require finite positive marginals. Remove zero-weight points.")
+    w = c if mass or tau2 == 0 else torch.ones_like(c)
+    h = eps * (grad_g - plan.apply(grad_f / r, 0))
+    # FP32 upstream values can miss the common total. Remove it along the constant mode.
+    h = h - w * (h.sum() / w.sum())
+    lambda_g, info, pre = solve_target(plan, r, c, w, eps * tau2, h, k=topk, max_iter=max_cg_iter,
+                                       rtol=cg_rtol, atol=cg_atol * eps)
+    P_lambda = plan.apply(lambda_g, 1)
+    lambda_f = (eps * grad_f - P_lambda) / r
+    grad_x = (2 * cost_scale / eps) * (
+        x * (lambda_f * r + P_lambda)[:, None] - lambda_f[:, None] * plan.apply(y, 1)
+        - plan.apply(y, 1, scale=lambda_g))
+    return grad_x.to(dtype), ImplicitGradInfo(info.cg_converged, info.cg_iters, info.cg_residual / eps,
+                                              pre.degree, pre.fallback)
+
+
 def implicit_grad_x(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -274,6 +325,9 @@ def implicit_grad_x(
     use_exp2: bool = True,
     autotune: bool = True,
     use_flashstyle: Optional[bool] = None,  # Deprecated, FlashSinkhorn is the only backend
+    preconditioner: str = "none",
+    topk: int = 40,
+    shift_mode: str = "raw",
 ) -> Tuple[torch.Tensor, ImplicitGradInfo]:
     """End-to-end implicit gradient: solve Sinkhorn then compute ∂L/∂x. Balanced OT only.
 
@@ -328,4 +382,7 @@ def implicit_grad_x(
         autotune=autotune,
         allow_tf32=allow_tf32,
         use_exp2=use_exp2,
+        preconditioner=preconditioner,
+        topk=topk,
+        shift_mode=shift_mode,
     )

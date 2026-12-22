@@ -11,11 +11,12 @@ which FP32 subtraction can round to zero, so every quantity here is accumulated 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
 
+from ..cg import conjugate_gradient
 from ._schur import TiledFP64Plan
 
 # Published defaults of the algorithm.
@@ -222,3 +223,32 @@ def topk_preconditioner(plan, r, c, w, omega, *, k=40):
         return TopKPreconditioner(gauge, inv_sqrt, fallback="nonpositive polynomial")
     result.coefficients, result.radius = coefficients, radius
     return result
+
+
+@torch.no_grad()
+def solve_target(plan, r, c, w, omega, h, *, k=40, max_iter=300, rtol=1e-6, atol=0.):
+    """Solve ``(D_c - P^T D_r^-1 P + omega D_w) z = h`` for h summing to zero.
+
+    Tolerances and residuals refer to the equation divided by ``sqrt(w)``. Returns
+    ``z`` orthogonal to ``w``, the CG outcome judged on the full residual, and the
+    preconditioner.
+    """
+    pre = topk_preconditioner(plan, r, c, w, omega, k=k)
+    root = w.sqrt()
+    diagonal = c + omega * w
+
+    def normalized(u):
+        z = u / root
+        return (diagonal * z - plan.coupling(z, r)) / root
+
+    rhs = h / root
+    u, info = conjugate_gradient(lambda v: pre.project(normalized(pre.project(v))), pre.project(rhs),
+                                 max_iter=max_iter, rtol=rtol, atol=atol, preconditioner=pre,
+                                 check_preconditioner=True)
+    u = pre.project(u)
+    residual = float((rhs - normalized(u)).norm())
+    # One active target leaves nothing to solve, only rounding in h.
+    limit = max(atol, rtol * info.cg_initial_residual)
+    converged = not info.breakdown and math.isfinite(residual) and (
+        residual <= limit or (int(plan.active_y.sum()) == 1 and info.cg_converged))
+    return u / root, replace(info, cg_converged=converged, cg_residual=residual), pre
