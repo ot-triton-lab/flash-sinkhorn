@@ -94,3 +94,69 @@ def test_end_to_end_agrees_with_fp32():
            for k in (dict(), dict(preconditioner="topk"))]
     assert all(info.cg_converged for _, info in out)
     torch.testing.assert_close(out[0][0], out[1][0], rtol=2e-3, atol=2e-3 * float(out[1][0].abs().max()))
+
+
+def test_nearly_disconnected_two_targets():
+    # By symmetry the two cross edges in the adjoint carry -1/2 and +1/2.
+    x = torch.tensor([[-3.05], [3.05]], dtype=torch.float64)
+    log_w = x.new_full((2,), .5).log()
+    f = -.5 * (log_w + torch.exp(x.new_tensor(-6.1 ** 2)).log1p()) - x[:, 0].square()
+    dx, info = implicit_grad_x_from_potentials(
+        x, x, f, f, x.new_zeros(2), x.new_tensor([1., -1.]), log_a=log_w, log_b=log_w,
+        eps=1., tau2=0., preconditioner="topk")
+    assert info.cg_converged
+    torch.testing.assert_close(dx, torch.full_like(x, 6.1), rtol=1e-11, atol=1e-11)
+
+
+def test_flashstyle_preserves_weights_at_large_norms():
+    x = torch.tensor([[2.**28, 0.], [-2.**28, 0.]], dtype=torch.float64)
+    y = x.new_tensor([[0., 0.], [0., 1.]])
+    f = x.new_zeros(2)
+    a = x.new_tensor([.25, .75])
+    dx, info = implicit_grad_x_from_potentials(
+        x, y, f, f, f, x.new_tensor([1., -1.]), log_a=a.log(), eps=1., tau2=0., preconditioner="topk")
+    assert info.cg_converged
+    torch.testing.assert_close(dx, x.new_tensor([[0., .5], [0., 1.5]]), rtol=1e-12, atol=1e-12)
+
+
+def test_uniform_defaults_and_one_target():
+    x = torch.zeros((2, 1), dtype=torch.float64)
+    y = x.new_tensor([[-1.], [0.], [1.]])
+    f, g = x.new_zeros(2), x.new_zeros(3)
+    dx, info = implicit_grad_x_from_potentials(
+        x, y, f, g, f, -y[:, 0], eps=1., tau2=1/3, preconditioner="topk")
+    assert info.cg_converged
+    torch.testing.assert_close(dx, torch.ones_like(x), rtol=1e-12, atol=1e-12)
+    x[1] = 1.
+    dx, info = implicit_grad_x_from_potentials(
+        x, y[1:2], f, g[:1], x[:, 0], g.new_ones(1), eps=1., tau2=0.,
+        log_a=x.new_tensor([0., -712.]), preconditioner="topk")
+    assert info.cg_converged and info.cg_iters == 0
+    torch.testing.assert_close(dx, 2*x)
+
+
+@pytest.mark.parametrize("mode,tau", [("raw", .3), ("mass", .3), ("raw", 0.)])
+def test_implicit_tolerance_and_total(mode, tau):
+    x = torch.zeros((1, 1), dtype=torch.float64)
+    y = x.new_tensor([[-1.], [0.], [1.]])
+    gf = torch.tensor([.8], dtype=torch.float32)
+    gg = torch.tensor([1.2, -.4, 2.**-22], dtype=torch.float32)
+    c = x.new_tensor([.25, .625, .125])
+    w = c if tau == 0 or mode == "mass" else torch.ones_like(c)
+    h = gg.double() - c * gf.double()
+    norm = float(((h - w * h.sum() / w.sum()) / w.sqrt()).norm())
+    for multiple in (.99, 1.01):
+        _, info = implicit_grad_x_from_potentials(
+            x, y, x[:, 0], torch.zeros_like(c), gf, gg, eps=.125, tau2=tau, log_b=c.log(),
+            preconditioner="topk", max_cg_iter=0, cg_rtol=0., cg_atol=multiple*norm, shift_mode=mode)
+        assert info.cg_residual == pytest.approx(norm, rel=1e-12)
+        assert info.cg_converged == (multiple > 1)
+
+
+def test_topk_rejects_invalid_settings_and_shapes():
+    x = torch.zeros((2, 1), dtype=torch.float64)
+    f = x[:, 0]
+    for bad in (dict(tau2=-.15), dict(cg_atol=float("inf")), dict(cg_rtol=float("nan")),
+                dict(max_cg_iter=-1), dict(topk=1.5), dict(log_a=f[:1]), dict(log_b=f[0])):
+        with pytest.raises(ValueError):
+            implicit_grad_x_from_potentials(x, x, f, f, f, f, eps=1., preconditioner="topk", **bad)

@@ -30,19 +30,21 @@ MIN_POLYNOMIAL = 1e-6
 
 
 class FP64Plan(TiledFP64Plan):
-    """An OTT plan evaluated in FP64 from the original inputs, by blocks of whole rows.
+    """A plan evaluated in FP64 from the original inputs, by blocks of whole rows.
 
+    By default f and g are OTT potentials. With flash_logs=(log_a, log_b)
+    they are shifted FlashStyle potentials with the weights still separate.
     Unlike ``TransportPlan`` it never rounds the inputs to FP32. ``cache=None`` stores
     the plan when that takes at most half of the free device memory, ``cache=False``
     re-evaluates it on every pass.
     """
     _TILE_ENTRIES = 1 << 24
 
-    def __init__(self, x, y, f, g, *, eps, cost_scale=1., cache=None, P=None):
+    def __init__(self, x, y, f, g, *, eps, cost_scale=1., cache=None, P=None, flash_logs=None):
         if x.ndim != 2 or y.ndim != 2 or x.shape[1] != y.shape[1] or min(*x.shape, len(y)) == 0:
             raise ValueError("Expected nonempty clouds with a common feature dimension.")
         if f.shape != (len(x),) or g.shape != (len(y),):
-            raise ValueError("Expected one OTT potential per point.")
+            raise ValueError("Expected one potential per point.")
         if any(t.device != x.device for t in (y, f, g)):
             raise ValueError("Clouds and potentials must share a device.")
         if not (math.isfinite(cost_scale) and cost_scale > 0 and math.isfinite(eps) and eps > 0):
@@ -52,8 +54,16 @@ class FP64Plan(TiledFP64Plan):
         self.x = x.double().masked_fill(~self.active_x[:, None], 0.)
         self.y = y.double().masked_fill(~self.active_y[:, None], 0.)
         self.eps, self.cost_scale = float(eps), float(cost_scale)
-        self.f_shift = self.f - self.cost_scale * self.x.square().sum(1)
-        self.g_shift = self.g - self.cost_scale * self.y.square().sum(1)
+        self.flash_logs = None
+        if flash_logs is None:
+            self.f_shift = self.f - self.cost_scale * self.x.square().sum(1)
+            self.g_shift = self.g - self.cost_scale * self.y.square().sum(1)
+        else:
+            la, lb = flash_logs
+            if la.shape != f.shape or lb.shape != g.shape or la.device != x.device or lb.device != x.device:
+                raise ValueError("Expected one log weight per point on the plan device.")
+            self.f_shift, self.g_shift = self.f, self.g
+            self.flash_logs = la.double(), lb.double()
         self.P = P
         self.auto_cache = P is None and cache is None
         if P is None and (fits_in_memory(x.device, len(x) * len(y)) if cache is None else cache):
@@ -79,7 +89,28 @@ class FP64Plan(TiledFP64Plan):
                 continue
             tile = self.x[i] @ self.y.T
             tile.mul_(2 * self.cost_scale).add_(self.f_shift[i, None]).add_(self.g_shift)
-            yield i, every, tile.div_(self.eps).exp_()
+            tile.div_(self.eps)
+            if self.flash_logs is not None:
+                la, lb = self.flash_logs
+                tile.add_(la[i, None]).add_(lb)
+            yield i, every, tile.exp_()
+
+    def row_flux(self, z, r, source_rhs=None):
+        """Yield P_ij (z_j - E_i[z]) with an optional prescribed row sum.
+
+        Center on an actual entry before taking the mean. This keeps the
+        small off-diagonal contributions when a row is nearly deterministic.
+        """
+        for i, _, tile in self.tiles():
+            pivot = z[tile.argmax(1)]
+            flux = (z[None, :] - pivot[:, None]).mul_(tile)
+            correction = -flux.sum(1)
+            if source_rhs is None:
+                flux.addcmul_(tile, (correction / r[i])[:, None])
+            else:
+                correction.add_(source_rhs[i])
+                flux.addcmul_(tile / r[i, None], correction[:, None])
+            yield i, flux
 
     def coupling(self, z, diag_x):
         out = torch.zeros_like(z)
@@ -241,14 +272,31 @@ def solve_target(plan, r, c, w, omega, h, *, k=40, max_iter=300, rtol=1e-6, atol
         z = u / root
         return (diagonal * z - plan.coupling(z, r)) / root
 
+    def accurate(u):
+        z = u / root
+        out = omega * w * z
+        for _, flux in plan.row_flux(z, r):
+            out.add_(flux.sum(0))
+        return out / root
+
+    def solve(operator, **options):
+        return conjugate_gradient(lambda v: pre.project(operator(pre.project(v))), pre.project(rhs),
+                                  preconditioner=pre, check_preconditioner=True, **options)
+
     rhs = h / root
-    u, info = conjugate_gradient(lambda v: pre.project(normalized(pre.project(v))), pre.project(rhs),
-                                 max_iter=max_iter, rtol=rtol, atol=atol, preconditioner=pre,
-                                 check_preconditioner=True)
-    u = pre.project(u)
-    residual = float((rhs - normalized(u)).norm())
-    # One active target leaves nothing to solve, only rounding in h.
+    single = int(plan.active_y.sum()) == 1
+    u, info = solve(normalized, max_iter=max_iter, rtol=rtol, atol=atol)
     limit = max(atol, rtol * info.cg_initial_residual)
+    u = pre.project(u)
+    residual = float((rhs - accurate(u)).norm())
+    # Nearly deterministic rows cancel almost all digits of the fast product, which
+    # can then confirm a wrong solution. Continue with the centered product.
+    if not residual <= limit and not single and info.cg_iters < max_iter and bool(torch.isfinite(u).all()):
+        v, more = solve(accurate, x0=u, max_iter=max_iter - info.cg_iters, rtol=0., atol=limit)
+        v = pre.project(v)
+        info = replace(more, cg_iters=info.cg_iters + more.cg_iters, cg_initial_residual=info.cg_initial_residual)
+        u, residual = v, float((rhs - accurate(v)).norm())
+    # One active target leaves nothing to solve, only rounding in h.
     converged = not info.breakdown and math.isfinite(residual) and (
-        residual <= limit or (int(plan.active_y.sum()) == 1 and info.cg_converged))
+        residual <= limit or (single and info.cg_converged))
     return u / root, replace(info, cg_converged=converged, cg_residual=residual), pre

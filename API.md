@@ -370,6 +370,23 @@ For a balanced potential loss, remove zero-mass points first and ensure
 The inverse coordinate HVP requires a positive definite coordinate Hessian.
 The returned information flags nonpositive curvature and failed inner solves.
 
+The implicit gradient functions default to `preconditioner="none"`. With
+`preconditioner="topk"` they solve the adjoint in FP64 and return FP64 if
+both upstream derivatives are FP64, otherwise FP32. Only the version from
+potentials runs on CPU. The end-to-end forward solve remains FP32 on CUDA.
+The width `topk` defaults to 40. The target shift in the original Jacobian
+is `tau2 * diag(w)`, with unit weights for a positive raw shift. Top-k uses
+realized target masses for `shift_mode="mass"` and for either mode at zero
+shift. The mass option requires Top-k.
+
+For Top-k implicit gradients, the solver subtracts any accepted difference
+in upstream totals from the target right-hand side in proportion to `w`.
+It reports the norm of the corrected Schur residual divided componentwise
+by `sqrt(w)`, in the original Jacobian units. The threshold is the larger
+of `cg_atol` and `cg_rtol` times the projected initial norm. A single target
+leaves no free variable. A small residual measures the adjoint solve at
+the supplied potentials and does not establish forward convergence.
+
 The low-level HVP accepts one `cg_backend` from `streaming` (default), `dense`,
 `batched` and `compiled`. Dense materializes the plan and uses PyTorch's
 matrix precision settings. Disable global CUDA matmul TF32 for strict FP32.
