@@ -12,7 +12,7 @@
   target masses. The default `"raw"` is unchanged.
 - Tune the plan-matrix and HVP kernels separately for row scaling, `use_exp2`, `allow_tf32` and
   single-point clouds. A configuration tuned for one variant could be reused for another and
-  exceed the GPU's shared memory.
+  exceed the GPU's shared memory. The keys also work with Triton 3.1.
 - Resume conjugate gradients in Hessian-vector products when rounding leaves the residual in
   original units just above the tolerance. These solves reported no convergence.
 
