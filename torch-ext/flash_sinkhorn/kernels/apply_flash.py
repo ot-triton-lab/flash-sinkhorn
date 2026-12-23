@@ -74,13 +74,14 @@ def _apply_plan_axis1_mat_flashstyle_kernel(
     CACHE_KEY_N,    # Bucketed n for autotune cache (n // 32)
     CACHE_KEY_M,    # Bucketed m for autotune cache (m // 32)
     D: tl.constexpr,
+    # Keyed parameters precede the tuned ones: Triton 3.1 finds keys by position among the passed arguments.
+    HAS_SCALE: tl.constexpr,
+    USE_EXP2: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    HAS_SCALE: tl.constexpr,
-    USE_EXP2: tl.constexpr,
-    ALLOW_TF32: tl.constexpr,
 ):
     """FlashStyle P @ V kernel with shifted potentials.
 
@@ -227,12 +228,13 @@ def _apply_plan_axis0_mat_flashstyle_kernel(
     CACHE_KEY_N,    # Bucketed n for autotune cache (n // 32)
     CACHE_KEY_M,    # Bucketed m for autotune cache (m // 32)
     D: tl.constexpr,
+    # Keyed parameters precede the tuned ones: Triton 3.1 finds keys by position among the passed arguments.
+    USE_EXP2: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    USE_EXP2: tl.constexpr,
-    ALLOW_TF32: tl.constexpr,
 ):
     """FlashStyle P^T @ V kernel with shifted potentials.
 

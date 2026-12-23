@@ -4,7 +4,23 @@ import torch
 
 from flash_sinkhorn.kernels import apply_flash, apply_ott
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required.")
+gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required.")
+
+
+def _keys_after_tuned_parameters(tuner):
+    tuned = {name for config in tuner.configs for name in config.kwargs}
+    order = list(tuner.arg_names)
+    # Triton 3.1 stores positions and later versions store names.
+    keys = tuner.keys if hasattr(tuner, "keys") else [order[i] for i in tuner.key_idx]
+    return [key for key in keys if order.index(key) > min(map(order.index, tuned))]
+
+
+def test_keys_precede_tuned_parameters():
+    """Triton 3.1 indexes keys among the passed arguments, which omit the tuned block sizes."""
+    for tuner in (apply_flash._apply_plan_axis1_mat_flashstyle_kernel_autotune,
+                  apply_flash._apply_plan_axis0_mat_flashstyle_kernel_autotune,
+                  apply_ott._mat5_axis1_kernel_autotune):
+        assert not _keys_after_tuned_parameters(tuner)
 
 
 def _clouds(n=256, d=3):
@@ -21,6 +37,7 @@ def _plan_mat(x, y, mat, zero, *, axis=1, scale=None, use_exp2=True, allow_tf32=
     )
 
 
+@gpu
 def test_scaled_and_unscaled_products_are_tuned_apart(monkeypatch):
     tuner = apply_flash._apply_plan_axis1_mat_flashstyle_kernel_autotune
     monkeypatch.setattr(tuner, "cache", {})
@@ -35,6 +52,7 @@ def test_scaled_and_unscaled_products_are_tuned_apart(monkeypatch):
     )
 
 
+@gpu
 @pytest.mark.parametrize("change", [{"use_exp2": False}, {"allow_tf32": True}])
 @pytest.mark.parametrize("kernel", ["axis1", "axis0", "mat5"])
 def test_arithmetic_variants_are_tuned_apart(monkeypatch, kernel, change):
@@ -53,6 +71,7 @@ def test_arithmetic_variants_are_tuned_apart(monkeypatch, kernel, change):
     assert len(tuner.cache) == 2
 
 
+@gpu
 @pytest.mark.parametrize("side", ["reduced", "output"])
 @pytest.mark.parametrize("kernel", ["axis1", "axis0", "mat5"])
 def test_single_point_clouds_are_tuned_apart(monkeypatch, kernel, side):

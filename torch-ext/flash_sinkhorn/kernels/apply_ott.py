@@ -62,12 +62,13 @@ def _mat5_axis1_kernel(
     CACHE_KEY_N,     # Bucketed n for autotune cache (n // 32)
     CACHE_KEY_M,     # Bucketed m for autotune cache (m // 32)
     D: tl.constexpr,
+    # Keyed parameters precede the tuned ones: Triton 3.1 finds keys by position among the passed arguments.
+    USE_EXP2: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    USE_EXP2: tl.constexpr,
-    ALLOW_TF32: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
