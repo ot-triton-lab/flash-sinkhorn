@@ -178,7 +178,8 @@ def _apply_plan_axis1_mat_flashstyle_kernel(
             scale = tl.load(scale_ptr + offs_n * stride_scale, mask=mask_n, other=0.0, eviction_policy="evict_first").to(
                 tl.float32
             )
-            mat_tile = mat_tile * scale[:, None]
+            # Mask the padding explicitly: a weight of 0 does not remove a NaN.
+            mat_tile = tl.where(mask_n[:, None], mat_tile * scale[:, None], 0.0)
 
         o_i = o_i * alpha[:, None] + tl.dot(w, mat_tile, allow_tf32=ALLOW_TF32)
         m_i = new_m

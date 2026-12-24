@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fix the gradients of the dense `SamplesLoss` backends on Triton 3.1. With `num_stages=2` and
+  `allow_tf32=True`, both defaults, the gradient with respect to `x` could be off by several
+  percent for `d <= 16` with the default `block_k=16`, or `17 <= d <= 32` with `block_k=32`. With
+  `num_stages=2` and `block_k >= d`, at either precision, NaN in the GPU memory after `g` could
+  corrupt the gradient with respect to `x`, and NaN after `f` the gradient with respect to `y`.
+  NaN after the `scale` vector of `apply_plan_mat_flashstyle` could also corrupt Hessian-vector
+  products with `allow_tf32=False`; this was seen with 2 and 3 target points. None of these
+  errors was observed with Triton 3.4.
 - Add `preconditioner="topk"` for balanced Hessian-vector products (`hvp_preconditioner` in
   `SamplesLoss`): a Chebyshev polynomial of the target overlaps from the largest plan entries
   of each row, solved in FP64. `implicit_grad_x` and `implicit_grad_x_from_potentials` accept it
