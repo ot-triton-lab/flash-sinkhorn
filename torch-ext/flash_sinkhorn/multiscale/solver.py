@@ -292,7 +292,7 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
         raise ValueError(f"tol={tol:g} is too small for {max(geo['N_B'], geo['M_B']):,} blocks: the per-block "
                          "omission budget underflows")
 
-    check = C.SampledCheck(x, y, a, b, eps, tol)
+    check = C.SampledCheck(x, y, a, b, eps, tol, cells=(joint, t))
     coarse_seconds = None
     records: List[dict] = []
     tiles: List[Tuple[int, int, int]] = []
