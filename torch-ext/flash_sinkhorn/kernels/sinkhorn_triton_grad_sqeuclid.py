@@ -14,16 +14,12 @@ from ._common import log_weights
 def _grad_autotune_configs() -> Sequence[triton.Config]:
     """Autotuning configs for gradient kernel.
 
-    CRITICAL: BLOCK_K must be < D to ensure multiple k iterations.
-    The Triton compiler has a bug where BLOCK_K >= D (single k iteration)
-    combined with 2D accumulator causes incorrect results.
-
-    We use BLOCK_K in {16, 32} to ensure this for most common d values (64+).
+    BLOCK_K in {16, 32} gives several k iterations for common d values (64+).
     """
     configs = []
     for block_m, block_n in ((64, 64), (128, 64), (64, 128)):
         # IMPORTANT: Use BLOCK_K <= 32 to ensure multiple k iterations for common d
-        for block_k in (16, 32):  # Removed 64 to avoid BLOCK_K >= D bug
+        for block_k in (16, 32):
             for num_warps in (4, 8):
                 for num_stages in (2, 3):
                     configs.append(
@@ -241,20 +237,22 @@ def _geomloss_grad_sqeuclid_impl(
                 vals = tl.fma(g - cost, inv_eps_log2, logb)
             else:
                 vals = (g - cost) * inv_eps + logb
-            # Out-of-bounds columns already have logb=-inf from the masked load.
+            # Mask the padding explicitly. Adding -inf does not remove a NaN.
+            vals = tl.where(mask_n[None, :], vals, -float("inf"))
 
             new_m, alpha, w = _online_softmax_rescale(vals, m_i, USE_EXP2)
 
             l_i = l_i * alpha + tl.sum(w, axis=1)
             o = o * alpha[:, None]
 
-            yv_t = tl.load(
-                y_ptr + offs_n[None, :] * stride_y0 + offs_d[:, None] * stride_y1,
-                mask=mask_d[:, None] & tl.broadcast_to(mask_n[None, :], (BLOCK_D, BLOCK_N)),
+            # Loading y as [N, D], without a transpose, avoids wrong TF32 gradients on Triton 3.1
+            # with two stages and BLOCK_K == BLOCK_D.
+            yv = tl.load(
+                y_ptr + offs_n[:, None] * stride_y0 + offs_d[None, :] * stride_y1,
+                mask=mask_n[:, None] & mask_d[None, :],
                 other=0.0,
                 eviction_policy="evict_first",
             ).to(tl.float32)
-            yv = tl.trans(yv_t)
             o += tl.dot(w, yv, allow_tf32=ALLOW_TF32)
             m_i = new_m
 
@@ -354,7 +352,8 @@ def _geomloss_grad_sqeuclid_impl(
             vals = tl.fma(f - cost, inv_eps_log2, loga)
         else:
             vals = (f - cost) * inv_eps + loga
-        # Out-of-bounds rows already have loga=-inf from the masked load.
+        # Mask the padding explicitly. Adding -inf does not remove a NaN.
+        vals = tl.where(mask_m[:, None], vals, -float("inf"))
 
         new_m, alpha, w = _online_softmax_rescale_axis0(vals, m_j, USE_EXP2)
 
@@ -533,7 +532,8 @@ def _geomloss_grad_sqeuclid_large_d_impl(
                 vals = tl.fma(g - cost, inv_eps_log2, logb)
             else:
                 vals = (g - cost) * inv_eps + logb
-            # Out-of-bounds columns already have logb=-inf from the masked load.
+            # Mask the padding explicitly. Adding -inf does not remove a NaN.
+            vals = tl.where(mask_n[None, :], vals, -float("inf"))
 
             new_m, alpha, w = _online_softmax_rescale(vals, m_i, USE_EXP2)
 
@@ -691,7 +691,8 @@ def _geomloss_grad_sqeuclid_large_d_impl(
             vals = tl.fma(f - cost, inv_eps_log2, loga)
         else:
             vals = (f - cost) * inv_eps + loga
-        # Out-of-bounds rows already have loga=-inf from the masked load.
+        # Mask the padding explicitly. Adding -inf does not remove a NaN.
+        vals = tl.where(mask_m[:, None], vals, -float("inf"))
 
         new_m, alpha, w = _online_softmax_rescale_axis0(vals, m_j, USE_EXP2)
 
@@ -771,15 +772,13 @@ def _default_block_sizes(
     Returns starting block sizes. The main function will clamp BLOCK_M/N
     based on shared memory constraints (see SHARED_MEM_BUDGET_KB).
 
-    CRITICAL: BLOCK_K must be < D to ensure multiple k iterations.
-    The Triton compiler has a bug where BLOCK_K >= D (single k iteration)
-    combined with 2D accumulator causes incorrect results.
+    BLOCK_K gives several k iterations when d > 16.
     """
     num_warps = 4
     block_m = 64  # Will be clamped by main function if needed
     block_n = 64
 
-    # Choose BLOCK_K to ensure multiple k iterations (BLOCK_K < D)
+    # Choose BLOCK_K to ensure multiple k iterations when d > 16
     # Also BLOCK_K must be >= 16 for tl.dot
     if d >= 64:
         block_k = 32  # Forces at least 2 k iterations for d >= 64
