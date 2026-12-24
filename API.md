@@ -624,6 +624,8 @@ solves. It can be false even when the cross solve succeeded.
   `fine_method`, and each decides on its own about dense updates and the fallback. At a finite `tol` the debiased
   cost of two close clouds can be slightly negative or depend on their order. `info.alternating_updates`,
   `mask_builds`, `mask_retries` and `relaxation_fallbacks` describe the work.
+- The default can require several times as many point updates as `fine_method="symmetric"` and run slower when
+  updates are expensive. Both methods use the same acceptance check, so try `"symmetric"` if a solve is slow.
 - The fine stage stops after three consecutive 64-update windows in which the
   sampled score improves by less than 1% per window, or after 8,192 updates.
   It stops as unstable when densely repairing a mask's empty block rows of
