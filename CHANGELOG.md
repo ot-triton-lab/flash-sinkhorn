@@ -8,8 +8,8 @@
   `num_stages=2` and `block_k >= d`, at either precision, NaN in the GPU memory after `g` could
   corrupt the gradient with respect to `x`, and NaN after `f` the gradient with respect to `y`.
   NaN after the `scale` vector of `apply_plan_mat_flashstyle` could also corrupt Hessian-vector
-  products with `allow_tf32=False`; this was seen with 2 and 3 target points. None of these
-  errors was observed with Triton 3.4.
+  products with `allow_tf32=False`; this was seen with 2, 3, 17, 33, 65 and 513 target points.
+  None of these errors was observed with Triton 3.4.
 - Add `preconditioner="topk"` for balanced Hessian-vector products (`hvp_preconditioner` in
   `SamplesLoss`): a Chebyshev polynomial of the target overlaps from the largest plan entries
   of each row, solved in FP64. `implicit_grad_x` and `implicit_grad_x_from_potentials` accept it
