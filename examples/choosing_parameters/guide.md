@@ -137,7 +137,10 @@ Use `symmetric` or `alternating` for second derivatives with respect to x. Set `
 and the weights fixed, and omit label costs. Check the iterative solver’s convergence warnings.
 `SamplesLoss(autotune=False)` also controls the dense HVP kernels.
 The [curvature tutorial](../advanced/plot_hvp_newton.py) demonstrates a small parameter model with these limits
-made explicit.
+made explicit. At a small blur, check first that the potentials have converged, or [refine
+them](../advanced/plot_newton_refinement.py) for a balanced problem. Pass the refined potentials to the
+low-level function, converted as in the Top-k tutorial, because `SamplesLoss` computes its own. If the
+conjugate gradients still struggle, try the [Top-k preconditioner](../advanced/plot_topk_hvp.py).
 
 Return to the [case gallery](../README.md#situations) for particle flows, attribute transfer, labelled datasets,
 high-dimensional embeddings, batches, and large 3-D clouds. The [API reference](../../API.md) lists the complete

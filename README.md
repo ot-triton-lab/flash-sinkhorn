@@ -68,7 +68,7 @@ unbalanced OT, stopping criteria, precision controls, HVP limits and low-level k
 
 Start with [From two point clouds to a differentiable loss](https://github.com/ot-triton-lab/flash-sinkhorn/blob/main/examples/getting_started/first_steps.ipynb),
 then [Choose parameters and check the result](https://github.com/ot-triton-lab/flash-sinkhorn/blob/main/examples/choosing_parameters/guide.ipynb).
-The [gallery](https://github.com/ot-triton-lab/flash-sinkhorn/blob/main/examples/README.md) contains 15 notebooks
+The [gallery](https://github.com/ot-triton-lab/flash-sinkhorn/blob/main/examples/README.md) contains 17 notebooks
 covering gradients, transport maps, relaxed marginals, embeddings, batches and large 3-D clouds.
 
 ```bash

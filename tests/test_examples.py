@@ -32,6 +32,8 @@ EXAMPLES = {
     "scale/plot_many_problems.py": ["many_problems.png"],
     "scale/plot_embeddings.py": ["embeddings.png"],
     "advanced/plot_hvp_newton.py": ["hvp_newton.png"],
+    "advanced/plot_newton_refinement.py": ["newton_refinement.png"],
+    "advanced/plot_topk_hvp.py": ["topk_hvp.png"],
     "advanced/plot_semi_dual.py": ["semi_dual.png"],
     "advanced/plot_label_cost.py": ["label_cost.png"],
     "advanced/plot_attribute_transfer.py": ["colour_transfer.png", "label_transfer.png"],
