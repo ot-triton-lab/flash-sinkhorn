@@ -14,8 +14,8 @@ them to clouds from 10,000 points to millions, on one GPU, using streaming compu
    concepts to a blob and an arc, applying the plan without constructing its full matrix.
 4. Pick an application below: fit a shape, carry an attribute, compare labelled data, or solve at a larger scale.
 
-All fifteen notebooks can be read in the browser, including a reference figure for each example. The first
-lesson and thirteen applications have executable code cells; the parameter guide is a reading notebook with
+All seventeen notebooks can be read in the browser, including a reference figure for each example. The first
+lesson and fifteen applications have executable code cells; the parameter guide is a reading notebook with
 links to those applications. Each application also has a Python script for command-line use.
 
 The displayed reference figures come from previous script runs. Notebook code outputs are initially empty;
@@ -78,6 +78,8 @@ Each `SamplesLoss` key call states `half_cost` and `debias`, whose defaults (`Fa
 | If you | Example | Key call | Figure |
 |---|---|---|---|
 | need curvature or Newton steps on a few parameters | [Curvature from Hessian-vector products](advanced/plot_hvp_newton.ipynb) · [Python](advanced/plot_hvp_newton.py) | `SamplesLoss(blur=0.05, half_cost=True, debias=False, scaling=0.95, allow_tf32=False)` | <img src="advanced/images/hvp_newton.png" width="200"> |
+| need Hessian-vector products at a small blur | [The Top-k preconditioner](advanced/plot_topk_hvp.ipynb) · [Python](advanced/plot_topk_hvp.py) | `hvp_x_sqeuclid_from_potentials(x, y, f_hat, g_hat, v, eps=0.05 ** 2, cost_scale=0.5, preconditioner="topk", shift_mode="mass")` | <img src="advanced/images/topk_hvp.png" width="200"> |
+| need converged potentials at a small blur | [Newton refinement](advanced/plot_newton_refinement.ipynb) · [Python](advanced/plot_newton_refinement.py) | `sinkhorn_newton(x, y, eps=0.02 ** 2, cost_scale=0.5, g_init=g)` | <img src="advanced/images/newton_refinement.png" width="200"> |
 | have a dense sample and a set of sites: quantization, Laguerre cells | [Semi-discrete transport: the c-transform](advanced/plot_semi_dual.ipynb) · [Python](advanced/plot_semi_dual.py) | `c_transform_cost(x, y, psi, cost_scale=0.5, allow_tf32=False, a=a, b=b)` | <img src="advanced/images/semi_dual.png" width="200"> |
 | compare labelled datasets (OTDD) | [Comparing labelled datasets: the label-augmented cost](advanced/plot_label_cost.ipynb) · [Python](advanced/plot_label_cost.py) | `SamplesLoss(blur=0.1, half_cost=True, debias=True, label_cost_matrix=W, lambda_y=1.0)` | <img src="advanced/images/label_cost.png" width="200"> |
 | carry colours or labels from one cloud to another | [Carrying colours and labels: barycentric projection](advanced/plot_attribute_transfer.ipynb) · [Python](advanced/plot_attribute_transfer.py) | `SamplesLoss(blur=0.05, half_cost=True, debias=False, potentials=True, scaling=0.95, allow_tf32=False)` | <img src="advanced/images/colour_transfer.png" width="200"> |

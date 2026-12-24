@@ -268,4 +268,4 @@ def test_generator_cli_reports_current_artifacts():
     result = subprocess.run([sys.executable, "examples/_notebooks.py", "--check"], cwd=ROOT,
                             text=True, capture_output=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "15 notebooks are up to date" in result.stdout
+    assert "17 notebooks are up to date" in result.stdout
