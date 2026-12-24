@@ -555,8 +555,13 @@ masks within the same `tol / 4` (see the limits below). The solver screens candi
 expanding to 8,192 when the decision is ambiguous. After a screening pass it
 checks both marginal L1 norms in FP64 over the full support for up to 2²² pairs.
 For larger problems it draws a fresh stratified sample per side from an equal
-mixture of mass and uniform probabilities and uses importance weights. This
-second check is empirical and can miss local errors. The exact tile bound above
+mixture of mass and uniform probabilities and uses importance weights. If that passes, it
+draws up to two points in each coarse cell and requires the L1 error estimated from them to stay within
+`tol` as well (`confirmation["cells"]`, rows and columns). A coarse solution treats a cell as one point and
+can be wrong on a few points that the other samples miss. With more than 8,192 cells per side, only those
+with the largest `a_i exp(d_i / eps)` are visited, `d_i` being the squared distance of a point from its
+cell's centroid, and the estimate covers these cells only. Near `tol` the draws can reject a good candidate,
+which costs further updates. All of this is empirical and can still miss local errors. The exact tile bound above
 applies only to the current mask and potentials.
 
 Each entry in `info.checks` includes the screening scores, candidate index and

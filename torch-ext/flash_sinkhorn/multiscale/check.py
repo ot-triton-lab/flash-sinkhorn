@@ -3,8 +3,11 @@
 Screening rows and columns are drawn once per solve and reused. Confirmation
 uses the full plan for small problems and fresh stratified draws otherwise. For each sampled row the exact row sum against every target gives
 ``|r_i/a_i - 1| = |expm1((f_i - T(g)_i)/eps)|``, whose mean estimates
-``||P1 - a||_1``; columns estimate ``||P^T 1 - b||_1`` the same way. A check
-passes when both means plus three standard errors are below ``tol``. This is
+``||P1 - a||_1``; columns estimate ``||P^T 1 - b||_1`` the same way. A screening
+stage passes when both means plus three standard errors are below ``tol``. A draw of
+that size can miss an error confined to a few points, for example two groups of
+points that one coarse cell merged. When the solver passes its coarse cells, a
+sampled confirmation is therefore followed by draws in the cells that merge most. This is
 an empirical stopping rule, not a bound.
 """
 
@@ -12,19 +15,21 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 
 from .._diagnostics import marginal_errors
 from ..kernels._common import log_weights
 from ..kernels.sinkhorn_splitn_sqeuclid import flashsinkhorn_lse_splitn, splitn_workspace
-from .geometry import pad_columns
+from .geometry import JointSort, SortedCloud, pad_columns
 
 FULL_CHECK_PAIRS = 2**22
 SAMPLE_Z = 3.0
 STAGE_ONE = (1024, 0)       # (samples per side, seed)
 STAGE_TWO = (8192, 159015)  # drawn only when stage one is inconclusive
+CELL_LIMIT = 8192            # coarse cells per side visited by a sampled confirmation
+CELL_SEED = 1_000_000_000    # keeps the draws in the cells apart from the stratified ones
 SPLIT_N = 64
 FP64_ROWS, FP64_COLS = 64, 2**20  # tile of the fp64 re-check
 
@@ -79,25 +84,101 @@ def _direction(x: torch.Tensor, source_weight: torch.Tensor, target: _Target, co
         importance = source_weight[idx].double() * cdf[-1] / proposal[idx]
     else:
         idx = sample_indices(source_weight, count, seed).to(x.device)
+    return _rows(x, idx, target, importance)
+
+
+def _rows(x: torch.Tensor, idx: torch.Tensor, target: _Target, importance=None) -> _Direction:
     xs = x.float()[idx]
     return _Direction(idx, pad_columns(xs), (xs * xs).sum(dim=1).contiguous(),
-                      torch.empty_like(target.log_weight), splitn_workspace(SPLIT_N, count, x.device), importance)
+                      torch.empty_like(target.log_weight), splitn_workspace(SPLIT_N, len(idx), x.device), importance)
+
+
+def _cell_draws(cloud: SortedCloud, t: int, eps: float, seed: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Input indices ``i`` and factors ``w`` with ``E[sum w |r_i/a_i - 1|]`` the part of ``||P1 - a||_1`` in the
+    ``CELL_LIMIT`` coarse cells with the most room for a merging error (in all cells if there are no more).
+
+    A coarse solution treats a cell as one point, which can be wrong at a point by a factor that grows
+    exponentially with its squared distance ``d_i`` from the cell's centroid over eps. The cells are ranked by
+    their largest ``a_i exp(d_i / eps)``.
+
+    One point of each cell is drawn by mass and, where the cell has any extent, one by mass times ``d_i``.
+    The second finds a few stray points among many. The balance heuristic ``A_c p_i / (p_i + q_i)`` keeps the
+    sum of both unbiased.
+    """
+    # One coordinate at a time: clouds have up to 2^27 points.
+    mass = cloud.weights.double()
+    _, cell, count = torch.unique_consecutive(cloud.keys >> t, return_inverse=True, return_counts=True)
+    last = count.cumsum(0) - 1
+    total = torch.zeros(len(last), dtype=torch.float64, device=mass.device).index_add_(0, cell, mass)
+    safe = total.masked_fill(total <= 0, 1.)
+    spread = torch.zeros_like(mass)
+    for k in range(3):
+        x = cloud.points[:, k].double()
+        center = torch.zeros_like(total).index_add_(0, cell, x * mass) / safe
+        spread += x.sub_(center[cell]).square_()
+        del x
+
+    def draw(density, generator):
+        """Per cell, an index drawn from ``density``, or -1 where the cell vanishes in the running sum.
+
+        The densities sum to about one in each cell, so a cell of tiny mass keeps its share of the sum. A parallel
+        running sum can fall by a rounding error, so the index is kept inside its cell and dropped where the
+        density is zero."""
+        cdf = density.cumsum(0)
+        end = cdf[last]
+        start = torch.cat((end.new_zeros(1), end[:-1]))
+        u = torch.rand(len(end), dtype=torch.float64, generator=generator).to(end.device)
+        # Strictly below ``end``, so the index stays in the cell and has a positive density.
+        at = torch.minimum(start + u * (end - start), torch.nextafter(end, start))
+        idx = torch.searchsorted(cdf, at, right=True)
+        idx = torch.maximum(torch.minimum(idx, last), last - count + 1)
+        return torch.where((end > start) & (density[idx] > 0), idx, -1)
+
+    generator = torch.Generator().manual_seed(seed)
+    by_mass = draw(mass / safe[cell], generator)
+    chosen = torch.nonzero(by_mass >= 0).flatten()
+    if len(chosen) > CELL_LIMIT:
+        room = (spread / eps).add_(mass.log())
+        room = torch.full_like(total, -math.inf).scatter_reduce_(0, cell, room, "amax")
+        chosen = chosen[room[chosen].topk(CELL_LIMIT).indices]
+        del room
+    spread.mul_(mass)
+    moment = torch.zeros_like(total).index_add_(0, cell, spread)
+    by_spread = draw(spread / moment.masked_fill(moment <= 0, 1.)[cell], generator)
+    second = chosen[(by_spread[chosen] >= 0) & (moment[chosen] > 0)]
+    has_second = torch.zeros_like(total, dtype=torch.bool)
+    has_second[second] = True
+
+    def factor(idx, c):
+        p = mass[idx]
+        q = torch.where(has_second[c], spread[idx] / moment[c].masked_fill(moment[c] <= 0, 1.) * total[c], 0.)
+        return total[c] * p / (p + q)
+
+    first = by_mass[chosen]
+    idx = torch.cat((first, by_spread[second]))
+    return cloud.perm[idx], torch.cat((factor(first, chosen), factor(by_spread[second], second)))
 
 
 def _direction_stats(ws: _Direction, target: _Target, source_pot, target_pot, eps: float) -> torch.Tensor:
     """(mean, standard error, mean + z * SE) of |expm1((f_i - T(g)_i)/eps)| over the sample."""
+    values = _deviation(ws, target, source_pot, target_pot, eps)
+    mean = values.mean()
+    se = values.std(correction=1) / math.sqrt(values.numel())
+    return torch.stack((mean, se, mean + SAMPLE_Z * se))
+
+
+def _deviation(ws: _Direction, target: _Target, source_pot, target_pot, eps: float, *, tf32=False) -> torch.Tensor:
+    """|expm1((f_i - T(g)_i)/eps)| of each sampled point, times its importance if it has one."""
     f_hat = (source_pot.float()[ws.idx] - ws.alpha_sample).contiguous()
     g_hat = (target_pot.float() - target.shift).contiguous()
     torch.add(target.log_weight, g_hat, alpha=1.0 / eps, out=ws.bias)
     transformed = flashsinkhorn_lse_splitn(
         ws.x_sample, target.points, ws.bias, eps, num_splits=SPLIT_N, cost_scale=1.0,
-        damping=1.0, allow_tf32=False, use_exp2=True, workspace=ws.workspace)
+        damping=1.0, allow_tf32=tf32, use_exp2=True, workspace=ws.workspace)
     values = torch.expm1((f_hat.double() - transformed.double()) / eps).abs()
     if ws.importance is not None:
         values = torch.where(ws.importance > 0, values * ws.importance, 0.)
-    mean = values.mean()
-    se = values.std(correction=1) / math.sqrt(values.numel())
-    return torch.stack((mean, se, mean + SAMPLE_Z * se))
+    return values
 
 
 @torch.no_grad()
@@ -145,9 +226,14 @@ def _stage_one_action(score: dict, tol: float) -> str:
 
 
 class SampledCheck:
-    """Two-stage sampled check; samples and workspaces are prepared once and reused."""
+    """Two-stage sampled check; samples and workspaces are prepared once and reused.
 
-    def __init__(self, x, y, a, b, eps: float, tol: float):
+    ``cells`` is the joint sort and the level of the solver's coarse cells. With it, a sampled confirmation
+    also needs the estimated error within the cells that merge most to stay within ``tol``.
+    """
+
+    def __init__(self, x, y, a, b, eps: float, tol: float, cells: Optional[Tuple[JointSort, int]] = None):
+        self.cells = cells
         self.x, self.y, self.a, self.b = x, y, a, b
         self.eps, self.tol = float(eps), float(tol)
         self._confirmation = 0
@@ -190,9 +276,28 @@ class SampledCheck:
                 sides.append(_direction_stats(ws, self._targets[k], u, v, self.eps).tolist())
         score = max(side[2] for side in sides)
         finite = all(math.isfinite(t) for side in sides for t in side)
-        return dict(strategy="stratified_fp64" if fp64 else "stratified", seeds=(seed, seed + 1),
-                    count=count, row=sides[0], col=sides[1], score=score if finite else None,
-                    accepted=finite and score <= self.tol)
+        record = dict(strategy="stratified_fp64" if fp64 else "stratified", seeds=(seed, seed + 1),
+                      count=count, row=sides[0], col=sides[1], score=score if finite else None,
+                      accepted=finite and score <= self.tol)
+        if record["accepted"] and self.cells is not None:
+            record["cells"] = self._confirm_cells(f, g, seed, fp64=fp64)
+            record["accepted"] = all(math.isfinite(v) and v <= self.tol for v in record["cells"])
+        return record
+
+    def _confirm_cells(self, f, g, seed: int, *, fp64) -> Tuple[float, float]:
+        """Estimates of both marginal L1 errors within the coarse cells that merge most."""
+        joint, t = self.cells
+        out = []
+        for k, (cloud, x, y, b, u, v) in enumerate(((joint.source, self.x, self.y, self.b, f, g),
+                                                     (joint.target, self.y, self.x, self.a, g, f))):
+            idx, weight = _cell_draws(cloud, t, self.eps, CELL_SEED + seed + k)
+            if fp64:
+                values = torch.where(weight > 0, _fp64_deviation(x, u, idx, y, v, b, self.eps) * weight, 0.)
+            else:
+                # The coordinates are exact in TF32. It changes the transform by about 1e-5 eps and is four times faster.
+                values = _deviation(_rows(x, idx, self._targets[k], weight), self._targets[k], u, v, self.eps, tf32=True)
+            out.append(float(values.sum()))
+        return tuple(out)
 
     def evaluate_fp64(self, f: torch.Tensor, g: torch.Tensor) -> dict:
         """The same two-stage decision on the same samples, with the statistic in fp64 (much slower: it is meant

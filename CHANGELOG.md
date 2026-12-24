@@ -15,12 +15,17 @@
   exceed the GPU's shared memory. The keys also work with Triton 3.1.
 - Resume conjugate gradients in Hessian-vector products when rounding leaves the residual in
   original units just above the tolerance. These solves reported no convergence.
-- `SamplesLoss(backend="multiscale")` now defaults to alternating updates for coarse continuation and
-  sparse point updates of OT(x, y). Both stages may use over-relaxation. Sparse updates can reuse block
-  masks while keeping omitted mass bounded in exact arithmetic. The acceptance check is unchanged. Costs
-  and potentials can differ from v0.4.2 at the same `tol`, which targets the marginal error only.
-  The same updates serve all three problems of a debiased cost. Dense point updates and `solve_multiscale`
-  called directly keep the symmetric updates. Pass `fine_method="symmetric"` for the updates of v0.4.2.
+- `SamplesLoss(backend="multiscale")` now defaults to alternating updates for coarse continuation
+  and sparse point updates of OT(x, y). Both stages may use over-relaxation. Sparse updates can
+  reuse block masks while keeping omitted mass bounded in exact arithmetic. Both methods use the
+  same acceptance check. Costs and potentials can differ from v0.4.2 at the same `tol`, which
+  targets the marginal error only. The same updates serve all three problems of a debiased cost.
+  Dense point updates and `solve_multiscale` called directly keep the symmetric updates. Pass
+  `fine_method="symmetric"` for the updates of v0.4.2.
+- `backend="multiscale"`: for more than 2^22 pairs, also estimate the error inside the coarse cells
+  that merge most before accepting. A coarse solution could be accepted with a large error on a few
+  points, for example two strays next to many copies of one point. Easy solves take 0.01 to 0.27 s
+  longer (2^19 to 2^23 points, A100).
 
 ## 0.4.2
 
