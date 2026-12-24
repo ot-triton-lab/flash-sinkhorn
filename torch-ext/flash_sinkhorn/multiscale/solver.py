@@ -21,10 +21,11 @@ import torch
 import torch.nn.functional as F
 
 from . import check as C
+from .alternating import AlternatingFine, UncertifiedUpdate
 from .coarse import (CONTINUATION_MAX_UPDATES, CONTINUATION_THRESHOLD_CHECKS, CONTINUATION_THRESHOLD_FRACTION,
-                     coarse_state, coarse_updates, continue_coarse, lift)
-from .fine import (MASK_TOL_DIVISOR, FineState, MaskTooLarge, UnstableMask, WorkBudget, WorkMeter, fine_step,
-                   mask_delta_rel, physical_pair, warm_state)
+                     coarse_state, coarse_updates, continue_coarse, continue_coarse_alternating, lift)
+from .fine import (MASK_TOL_DIVISOR, FineState, MaskTooLarge, UnstableMask, WorkBudget, WorkMeter, dense_by_geometry,
+                   fine_step, mask_delta_rel, physical_pair, warm_state)
 from .sparse_step import REPAIR_QUERY_CHUNK, dense_lse_rows
 from .envelope import Envelope, envelope
 from .geometry import (INT32_OFFSET_LIMIT, PAD_K, annealing_schedule, block_summaries, build_cells, choose_block_size,
@@ -45,9 +46,11 @@ WORK_PER_POINT = 4e8  # the fine stage's charged work is at most 4e8 point pairs
 CHECK_INTERVALS = (1, 2, 4, 8, 16)
 CHECK_WORK_FRACTION = 0.1       # a check may cost at most this share of the updates between checks
 NEAR_TARGET_FACTOR = 2.0        # check every update once the stage-one score is within 2 tol
+CHECK_DECREASE = 0.95           # alternating updates: relative decrease of the mask error between checks near the target
 MILESTONE = 16                  # a check (and, near the target, a terminal preview) every 16 updates
 MAX_POINTS = INT32_OFFSET_LIMIT // PAD_K  # per side: offsets up to 16 * rows - 1 into the padded coordinates
 FP32_MAX = torch.finfo(torch.float32).max
+FINE_METHODS = ("symmetric", "alternating")
 # The weights may miss a sum of one by at most min(1e-3, tol / MASK_TOL_DIVISOR): the mass defect
 # takes no larger share of the residual budget than the mask omission does.
 WEIGHT_SUM_TOLERANCE = 1e-3
@@ -88,6 +91,11 @@ class MultiscaleInfo:
     continuation_stop: str = ""  # target, flat, cap or invalid. Empty if an earlier lift passed.
     continuation_D: Optional[float] = None  # final coarse statistic, when valid
     continuation_cap: int = 0  # zero when no continuation was needed
+    fine_method: str = "symmetric"  # the updates the fine stage ended with
+    alternating_updates: int = 0    # included in fine_updates
+    mask_builds: int = 0            # alternating updates only, as are the next two
+    mask_retries: int = 0
+    relaxation_fallbacks: int = 0
 
 
 @dataclass(frozen=True)
@@ -255,9 +263,16 @@ def check_limits(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.Ten
 
 @torch.no_grad()
 def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.Tensor,
-                     eps: float, tol: float, *, restore_zero_weights: bool = True, profile_stages: bool = False
-                     ) -> Tuple[torch.Tensor, torch.Tensor, MultiscaleInfo]:
-    """Potentials ``(f, g)`` in input order for ``C = ||x - y||^2`` and probability weights ``a, b``."""
+                     eps: float, tol: float, *, restore_zero_weights: bool = True, profile_stages: bool = False,
+                     fine_method: str = "symmetric") -> Tuple[torch.Tensor, torch.Tensor, MultiscaleInfo]:
+    """Potentials ``(f, g)`` in input order for ``C = ||x - y||^2`` and probability weights ``a, b``.
+
+    ``fine_method="alternating"`` uses alternating updates for coarse continuation and for sparse fine
+    updates on reused masks (:mod:`.alternating`). It returns to the symmetric updates, from the
+    potentials reached, when it cannot bound the omitted mass. Dense fine updates are always symmetric.
+    """
+    if fine_method not in FINE_METHODS:
+        raise ValueError(f"fine_method must be one of {FINE_METHODS}")
     x, y, a, b = _prepared(x, y, a, b, eps, tol)
     coarse_start = time.perf_counter()
     device = x.device
@@ -285,6 +300,8 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
     counts = dict(fine=0, previews=0)
     extra, continuation_stop, continuation_D = 0, "", None
     meter = WorkMeter(WORK_PER_POINT * (n + m) / 2, profile_stages=profile_stages)
+    alternating: Optional[AlternatingFine] = None
+    method = "symmetric"
 
     def evaluate(kind: str, step: int, pair_fn: Callable):
         nonlocal best
@@ -319,8 +336,9 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
                                                             f"{env.ulp_over_eps:.2g})"]))
             if continuation_stop in ("flat", "cap"):
                 detail += (f". Coarse continuation stopped ({continuation_stop}) with D = {continuation_D:.3g}. "
-                           f"Target D <= {CONTINUATION_THRESHOLD_FRACTION * tol:.3g} on "
-                           f"{CONTINUATION_THRESHOLD_CHECKS} consecutive checks")
+                           f"Target D <= {CONTINUATION_THRESHOLD_FRACTION * tol:.3g}")
+                detail += (" on one probe" if fine_method == "alternating" else
+                           f" on {CONTINUATION_THRESHOLD_CHECKS} consecutive checks")
             elif continuation_stop == "invalid":
                 detail += ". Invalid coarse statistic. Discarded the continuation updates"
         info = MultiscaleInfo(accepted=accepted, stop=stop, detail=detail, fine_work=meter.spent,
@@ -335,7 +353,11 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
                               zero_weight_seconds=zero_seconds, coarse_seconds=elapsed,
                               check_seconds=sum(r["check_seconds"] for r in records),
                               transpose_entries=meter.transpose_entries, repair_pairs=meter.repair_pairs,
-                              transpose_seconds=meter.seconds("transpose"), repair_seconds=meter.seconds("repair"))
+                              transpose_seconds=meter.seconds("transpose"), repair_seconds=meter.seconds("repair"),
+                              fine_method=method, **({} if alternating is None else dict(
+                                  alternating_updates=alternating.updates, mask_builds=alternating.mask_builds,
+                                  mask_retries=alternating.mask_retries,
+                                  relaxation_fallbacks=alternating.relaxation_fallbacks)))
         return pair[0], pair[1], info
 
     # Anneal up to the first entry at eps; a lift that passes returns immediately.
@@ -353,7 +375,8 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
         return finish(tail_pair, accepted=True, kind="lift", step=0)
 
     # A coarse exit still needs a point-level check. Invalid batches keep the tail lift.
-    continued, committed, extra, continuation_stop, continuation_D = continue_coarse(state, eps, tol)
+    continued, committed, extra, continuation_stop, continuation_D = (
+        continue_coarse_alternating if fine_method == "alternating" else continue_coarse)(state, eps, tol)
     fine_pair = tail_pair
     if committed:
         fine_pair, entry = evaluate("lift", 0, lambda: lift(geo, continued, eps))
@@ -395,13 +418,60 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
                 found = (pair, "terminal", 0)
         h, step_seconds, cold = 0, None, False
         window_score, slow = None, 0
-        while found is None and h < FINE_CEILING:
-            target = _next_check(h, FINE_CEILING, _interval(last["seconds"], step_seconds, last, tol, cold))
-            before = _autotune_entries()
-            seconds, fs = _timed(device, lambda: advance(fs, target - h))
-            step_seconds, cold = seconds / (target - h), _autotune_entries() != before
-            h = target
-            pair, last = fine_check("ordinary", h, lambda: physical_pair(geo, fs))
+        pending_check = None
+        if found is None and fine_method == "alternating" and not dense_by_geometry(geo, eps):
+            method = "alternating"
+            try:
+                alternating, due = AlternatingFine(geo, fs, eps, tol, meter), tol
+                del fs  # restore from the last complete update on handover
+                while found is None and alternating.updates < FINE_CEILING:
+                    # The error on the mask schedules the independent check, which alone accepts. Each window is
+                    # checked too, which keeps the best candidate, the stall rule and the nonfinite count current.
+                    error = alternating.advance(min(FINE_CEILING, (alternating.updates // FINE_WINDOW + 1) * FINE_WINDOW))
+                    h = alternating.updates
+                    window = h % FINE_WINDOW == 0
+                    # After a rejection near the target, wait for a further decrease before the next check.
+                    if not (window or h == FINE_CEILING or (due > 0 and error <= due) or not math.isfinite(error)):
+                        continue
+                    due = min(tol, CHECK_DECREASE * error)
+                    pending_check = alternating.candidate
+                    pair, last = fine_check("ordinary", h, lambda: physical_pair(geo, pending_check))
+                    pending_check = None
+                    if last["accepted"]:
+                        found = (pair, "ordinary", h)
+                    elif nonfinite >= UNSTABLE_NONFINITE_CHECKS:
+                        raise UnstableMask(f"{UNSTABLE_NONFINITE_CHECKS} checks in a row gave no finite score")
+                    elif window:
+                        slow = slow + 1 if _window_slow(window_score, last["rank"], h == FINE_WINDOW) else 0
+                        window_score = last["rank"]
+                        if slow >= FINE_SLOW_WINDOWS:
+                            stop = "stalled"
+                            detail = (f"the sampled score improved by less than {FINE_MIN_PROGRESS:.0%} in each of "
+                                      f"{FINE_SLOW_WINDOWS} windows of {FINE_WINDOW} alternating updates")
+                            break
+                h = FINE_CEILING                # the symmetric loop below has nothing left to do
+            except (UncertifiedUpdate, MaskTooLarge, torch.cuda.OutOfMemoryError):
+                # The symmetric updates continue from the potentials reached. Their masks are smaller and are not kept.
+                method = "symmetric"
+                if alternating is not None:
+                    h, fs = alternating.updates, FineState(alternating.f, alternating.g, alternating.updates)
+            finally:
+                if alternating is not None:
+                    counts["fine"] = alternating.updates
+                    tiles.extend(alternating.tiles)
+                    # Release the tensors before any further work. The counters stay for the report.
+                    alternating.mask = alternating.candidate = alternating.f = alternating.g = None
+                    alternating.on_x = alternating.on_y = None
+        while found is None and (pending_check is not None or h < FINE_CEILING):
+            # Retry an interrupted check once after freeing the mask, even at the ceiling.
+            if pending_check is None:
+                target = _next_check(h, FINE_CEILING, _interval(last["seconds"], step_seconds, last, tol, cold))
+                before = _autotune_entries()
+                seconds, fs = _timed(device, lambda: advance(fs, target - h))
+                step_seconds, cold = seconds / (target - h), _autotune_entries() != before
+                h = target
+            pair, last = fine_check("ordinary", h, lambda: physical_pair(geo, pending_check or fs))
+            pending_check = None
             if last["accepted"]:
                 found = (pair, "ordinary", h)
                 break
@@ -423,7 +493,7 @@ def solve_multiscale(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch
                     break
             if stalled:
                 stop = "stalled"
-                detail = (f"the sampled score improved by less than {FINE_MIN_PROGRESS:.0%} over "
+                detail = (f"the sampled score improved by less than {FINE_MIN_PROGRESS:.0%} in each of "
                           f"{FINE_SLOW_WINDOWS} windows of {FINE_WINDOW} updates")
                 break
     except UnstableMask as ex:

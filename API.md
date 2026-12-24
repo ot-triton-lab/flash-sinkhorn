@@ -79,6 +79,7 @@ factor.
 |-----------|------|---------|-------------|
 | `backend` | `str` | `"symmetric"` | Backend: `"symmetric"` (GeomLoss-style), `"alternating"` (OTT-JAX-style) or `"multiscale"` (large 3-D point clouds, see below). |
 | `tol` | `float` or `None` | `None` | Target marginal residual `max(‖P1−a‖₁, ‖Pᵀ1−b‖₁)` for `backend="multiscale"` (default `5e-3`); rejected by the other backends. |
+| `fine_method` | `str` or `None` | `None` | Coarse continuation and sparse point updates of `backend="multiscale"`: `"alternating"` (used for `None`) or `"symmetric"`, the updates of v0.4.2 (see [Multiscale Backend](#multiscale-backend-large-3-d-point-clouds)). The other backends do not use it and reject `"alternating"`. |
 | `autotune` | `bool` | `True` | Enable Triton autotuning for dense forward, gradient and HVP kernels, including Mat5. |
 
 **Backend comparison:**
@@ -543,11 +544,14 @@ info = loss.last_multiscale_info        # accepted, stop, detail, envelope, fine
 ```
 
 The multiscale backend sorts both clouds along a Morton curve, anneals Sinkhorn on
-cell centroids, lifts the potentials to the points and finishes with block-sparse
-symmetric updates (dense ones when the blur spans most of the cloud). The mask is
-rebuilt at every update; in exact arithmetic, omitting a tile removes at most `δ a_i`
+cell centroids and lifts the potentials to the points. When neither the lift nor one
+symmetric preview from it passes the check, block-sparse alternating updates follow (dense symmetric
+ones when the blur spans most of the cloud).
+`fine_method="symmetric"` selects the averaged updates of v0.4.2, which rebuild the mask
+at every update. In exact arithmetic, omitting a tile then removes at most `δ a_i`
 from each of its rows and `δ b_j` from each of its columns, with `δ = tol / (4 max(N_B, M_B))`,
-so no row or column loses more than `tol / 4` of its mass. The solver screens candidates with 1,024 independent draws per side,
+so no row or column loses more than `tol / 4` of its mass. The alternating updates reuse
+masks within the same `tol / 4` (see the limits below). The solver screens candidates with 1,024 independent draws per side,
 expanding to 8,192 when the decision is ambiguous. After a screening pass it
 checks both marginal L1 norms in FP64 over the full support for up to 2²² pairs.
 For larger problems it draws a fresh stratified sample per side from an equal
@@ -584,7 +588,7 @@ solves. It can be false even when the cross solve succeeded.
   level within the L2 budget is kept. Clouds smaller than about 8192 points per side are annealed
   on the points themselves; a GPU whose L2 budget holds no cell level is refused.
 - If the first two lifts fail their checks, the coarse solver continues at the target
-  epsilon in batches of 64 updates. At each batch end, it computes `D_c` from the
+  epsilon in batches of 64 updates. With `fine_method="symmetric"`, it computes `D_c` at each batch end from the
   **last single update**. On each side it takes the mass-weighted mean of
   `abs(2 * change_in_potential / eps)` and uses the larger of the two means.
   Two consecutive checks at or below `tol / 2` stop the continuation. It also
@@ -592,6 +596,11 @@ solves. It can be false even when the cross solve succeeded.
   extra updates. Any decrease resets the flat counter. A valid coarse exit
   triggers another lift and point-level check. Only the point-level checks can
   establish `info.accepted`.
+- With the default `fine_method="alternating"`, coarse continuation uses dense alternating updates with optional relaxation.
+  A plain update probes at least every 10 updates and at every batch end. Its `D_c` estimates the column L1
+  error on the cells with the target potential moved halfway. The row error may be larger. One probe at or
+  below `tol / 2` suffices. Three consecutive batch ends without a new minimum stop the continuation as flat.
+  The cap is unchanged. A nonfinite potential retained after fallback ends the continuation as invalid at the next probe.
 - `info.continuation_stop` records `"target"`, `"flat"`, `"cap"` or `"invalid"`.
   An invalid statistic discards the extra updates and keeps the previous lift.
   `continuation_updates` counts all attempted extra updates, including discarded
@@ -599,6 +608,22 @@ solves. It can be false even when the cross solve succeeded.
   `continuation_cap` gives the extra-update limit. If an earlier lift passes,
   the stop string is empty, the update count and cap are zero, and `continuation_D`
   is `None`.
+- The default also uses alternating sparse updates on the points. The target update reads the new source potential.
+  Steps may be over-relaxed when many more are expected, and a mask can serve several updates. A mask is built with
+  a threshold at least 256 times smaller than `δ` and is used only while no omitted entry can have grown by more
+  than that factor, so the omitted mass stays within `tol / 4` for each update, in exact arithmetic. It can be
+  replaced earlier. When only the relaxed step leaves this range or is not finite, or when the relaxed step gains
+  too little in the dual objective, the plain step is used. When the plain step leaves it, the half-step is
+  recomputed on a new mask. If five masks fail for one half-step, the growth under the plain step is not finite or a
+  mask does not fit in device memory, the symmetric updates continue from the potentials reached. `info.fine_method`
+  then reads `"symmetric"`, as it does when no alternating point update was needed. At a plain update that is
+  checked, the returned target potential moves half of its last update. This shares the remaining error between rows
+  and columns, not always equally. The error measured on the mask schedules the independent check described above
+  and sets the relaxation. The check alone accepts. The budget, ceiling and stall rule are shared with the symmetric
+  updates. Dense fine updates are always symmetric. With `debias=True` all three problems use the same
+  `fine_method`, and each decides on its own about dense updates and the fallback. At a finite `tol` the debiased
+  cost of two close clouds can be slightly negative or depend on their order. `info.alternating_updates`,
+  `mask_builds`, `mask_retries` and `relaxation_fallbacks` describe the work.
 - The fine stage stops after three consecutive 64-update windows in which the
   sampled score improves by less than 1% per window, or after 8,192 updates.
   It stops as unstable when densely repairing a mask's empty block rows of
@@ -618,7 +643,7 @@ solves. It can be false even when the cross solve succeeded.
   `repair_pairs` distinguish other costs from `fine_work`. Pass
   `profile_stages=True` to `solve_multiscale` for CUDA event timings in
   `transpose_seconds` and `repair_seconds`.
-- Limits, measured on A100-SXM4-80GB at tol 1e-2 (looser than the default 5e-3): tests of uniform, clustered (32
+- Limits, measured on A100-SXM4-80GB with `fine_method="symmetric"` at tol 1e-2 (looser than the default 5e-3): tests of uniform, clustered (32
   Gaussian clusters), surface and heterogeneous clouds, lognormal weights, LiDAR and N-body data, 2^22 to 2^27
   points, at blurs of 0.35 to 100 median nearest-neighbour spacings.
   `flash_sinkhorn.multiscale.check_limits(x, y, a, b, eps)` reads two warning thresholds from the geometry alone, on
@@ -644,6 +669,7 @@ solves. It can be false even when the cross solve succeeded.
 - An unconfirmed solve records its stop in `info.stop` and explains it in `info.detail`; `info.envelope` holds both
   warning numbers.
 - `flash_sinkhorn.multiscale.solve_multiscale(x, y, a, b, eps, tol)` is the solver itself.
+  Its own `fine_method` defaults to `"symmetric"`.
   It returns `(f, g, info)` for the full cost `||x − y||²` and expects clouds already passed
   through `flash_sinkhorn.multiscale.preprocess_coordinates`; unrounded coordinates are rejected,
   the weights must sum to one within `min(1e-3, tol / 4)` (so must `SamplesLoss` weights with

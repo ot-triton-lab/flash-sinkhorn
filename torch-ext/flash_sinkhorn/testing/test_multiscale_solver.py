@@ -1,5 +1,6 @@
 """End-to-end tests of backend="multiscale" and tables of its automatic rules."""
 
+import inspect
 import math
 import warnings
 
@@ -257,10 +258,12 @@ def test_lift_matches_dense_reference():
 @cuda
 def test_adapter_eps_potentials_debias_and_warning(monkeypatch):
     """half_cost solves ||x - y||^2 at eps / s and scales the potentials by s; debias adds two solves."""
-    calls = []
+    calls, methods = [], []
+    solver_default = inspect.signature(solve_multiscale).parameters["fine_method"].default
 
-    def fake(x, y, a, b, eps, tol, *, restore_zero_weights):
+    def fake(x, y, a, b, eps, tol, *, restore_zero_weights, fine_method=solver_default):
         assert restore_zero_weights == loss.potentials
+        methods.append(fine_method)
         calls.append((len(x), len(y), eps, tol))
         info = MultiscaleInfo(accepted=len(calls) != 3, stop="accepted", B=64, t=0, coarse_cells=(1, 1),
                               schedule_entries=1,
@@ -278,7 +281,9 @@ def test_adapter_eps_potentials_debias_and_warning(monkeypatch):
     assert loss.last_multiscale_info.accepted and loss.last_multiscale_result.all_accepted
     assert loss.last_multiscale_result.xx is None and loss.last_multiscale_result.yy is None
 
+    assert methods == ["alternating"]
     calls.clear()
+    methods.clear()
     loss = SamplesLoss("sinkhorn", blur=0.1, backend="multiscale", debias=True)
     with pytest.warns(RuntimeWarning, match="1 solve"):
         cost = loss(x, y)
@@ -292,6 +297,7 @@ def test_adapter_eps_potentials_debias_and_warning(monkeypatch):
     assert loss.last_multiscale_result.xy.accepted and loss.last_multiscale_result.xx.accepted
     assert not loss.last_multiscale_result.yy.accepted
     assert [c[:2] for c in calls] == [(256, 128), (256, 256), (128, 128)]
+    assert methods == ["alternating"] * 3
     assert float(cost) == pytest.approx(0.0, abs=1e-6)  # 3 - 3/2 - 3/2
 
 

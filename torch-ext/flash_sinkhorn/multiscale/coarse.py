@@ -1,7 +1,7 @@
 """Coarse stage: annealed Sinkhorn on cell centroids, the lift to the points, and the stall rule.
 
 Potentials are kept shifted, ``f_hat = f - ||x||^2``, for the full squared-Euclidean cost.
-Both half-steps of an update read the same incoming pair (symmetric updates).
+Annealing uses symmetric updates. Continuation can also use alternating updates.
 """
 
 from __future__ import annotations
@@ -132,3 +132,29 @@ def continue_coarse(state: CoarseState, eps: float, tau: float) -> Tuple[CoarseS
             return after, True, steps, "flat", D
         current, previous = after, D
     return current, True, steps, "cap", previous
+
+
+@torch.no_grad()
+def continue_coarse_alternating(state: CoarseState, eps: float, tau: float) -> Tuple[CoarseState, bool, int, str, Optional[float]]:
+    """:func:`continue_coarse` with alternating updates. D estimates the column L1 error at the target midpoint.
+
+    One probe at or below the target suffices. Three batch ends without a new minimum stop oscillations.
+    """
+    from .alternating import AlternatingCoarse
+
+    target = CONTINUATION_THRESHOLD_FRACTION * tau
+    run = AlternatingCoarse(state, eps, target)
+    best, flat, D = math.inf, 0, None
+    while run.updates < CONTINUATION_MAX_UPDATES:
+        batch = min(CONTINUATION_MAX_UPDATES, (run.updates // CONTINUATION_BATCH + 1) * CONTINUATION_BATCH)
+        while run.updates < batch and (D is None or D > target):
+            D = run.advance(batch)
+            if not math.isfinite(D):
+                return state, False, run.updates, "invalid", None
+        flat = 0 if D < best else flat + 1
+        best = min(best, D)
+        stop = "target" if D <= target else "flat" if flat >= CONTINUATION_FLAT_CHECKS else ""
+        if stop:
+            break
+    f, g = run.candidate
+    return replace(state, f_hat=f, g_hat=g), True, run.updates, stop or "cap", D

@@ -409,6 +409,8 @@ class SamplesLoss(torch.nn.Module):
         tol: Optional[float] = None,
         hvp_shift_mode: str = "raw",
         hvp_topk: int = 40,
+        # Updates of backend="multiscale": "alternating" (its default) or "symmetric"
+        fine_method: Optional[str] = None,
     ):
         super().__init__()
 
@@ -487,6 +489,13 @@ class SamplesLoss(torch.nn.Module):
                 raise ValueError("tol must be in (0, 1].")
         elif tol is not None:
             raise ValueError('tol applies only to backend="multiscale".')
+        if fine_method is None:
+            fine_method = "alternating" if backend == "multiscale" else "symmetric"
+        if fine_method not in ("symmetric", "alternating"):
+            raise ValueError('fine_method must be "symmetric" or "alternating".')
+        if fine_method != "symmetric" and backend != "multiscale":
+            raise ValueError('fine_method applies only to backend="multiscale".')
+        self.fine_method = fine_method
 
         # Handle reach -> reach_x/reach_y conversion (legacy API compatibility)
         if reach is not None:
@@ -667,7 +676,8 @@ class SamplesLoss(torch.nn.Module):
         not_accepted = []
 
         def solve(x, y, a, b, name):
-            f, g, info = solve_multiscale(x, y, a, b, eps, self.tol, restore_zero_weights=self.potentials)
+            f, g, info = solve_multiscale(x, y, a, b, eps, self.tol, restore_zero_weights=self.potentials,
+                                          fine_method=self.fine_method)
             if not info.accepted:
                 not_accepted.append((name, info))
             if not self.potentials:
@@ -676,6 +686,7 @@ class SamplesLoss(torch.nn.Module):
 
         a, b = parsed.a.detach().float().contiguous(), parsed.b.detach().float().contiguous()
         x, y = preprocess_coordinates(parsed.x, parsed.y, a, b)
+        # One update rule for all three problems: their errors then cancel for equal clouds.
         f, g, xy = solve(x, y, a, b, "OT(a, b)")
         xx = yy = None
         if self.potentials:
