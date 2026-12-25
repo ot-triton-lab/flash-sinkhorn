@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Prevent drift along the constant mode in balanced FP32 Hessian-vector products. When both CG
+  tolerances were below what FP32 can reach, such as `1e-8`, the returned vector could be wrong by
+  orders of magnitude. Such a solve can still report no convergence, and its accuracy depends on
+  the conditioning.
+
 ## 0.5.0
 
 ### FlashSinkhorn 2
