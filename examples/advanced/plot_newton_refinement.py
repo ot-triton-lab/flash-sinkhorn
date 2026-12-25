@@ -10,9 +10,7 @@ of thousands of points per side.
 the potential of a short solve; which outputs need the extra accuracy, and which do not; and what to check in the
 result.
 
-**Version:** this example needs a version newer than 0.4.2. Until the next release, install the package from the
-main branch:
-``pip install --upgrade "flash-sinkhorn[notebooks] @ git+https://github.com/ot-triton-lab/flash-sinkhorn"``.
+**Version:** this example needs flash-sinkhorn 0.5.0 or newer.
 """
 
 # %%

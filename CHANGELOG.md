@@ -1,6 +1,35 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
+
+### FlashSinkhorn 2
+
+- `SamplesLoss(backend="multiscale")` now defaults to alternating updates for coarse continuation
+  and sparse point updates of OT(x, y). Both stages may use over-relaxation. Sparse updates can
+  reuse block masks while keeping omitted mass bounded in exact arithmetic. Both methods use the
+  same acceptance check. Costs and potentials can differ from v0.4.2 at the same `tol`, which
+  targets the marginal error only. The same updates serve all three problems of a debiased cost.
+  Dense point updates and `solve_multiscale` called directly keep the symmetric updates. Pass
+  `fine_method="symmetric"` for the updates of v0.4.2.
+- `backend="multiscale"`: for more than 2^22 pairs, also estimate the error inside up to 8,192 coarse
+  cells per side before accepting, chosen by point mass and distance from the cell centroid. A coarse solution could be accepted with a large error on a few
+  points, for example two strays next to many copies of one point. Easy solves take 0.01 to 0.27 s
+  longer (2^19 to 2^23 points, A100).
+
+### New for small blur
+
+- Add `preconditioner="topk"` for balanced Hessian-vector products (`hvp_preconditioner` in
+  `SamplesLoss`): a Chebyshev polynomial of the target overlaps from the largest plan entries
+  of each row, solved in FP64. `implicit_grad_x` and `implicit_grad_x_from_potentials` accept it
+  too.
+- Add `sinkhorn_newton`, a damped Newton refinement of balanced potentials in FP64 over all
+  pairs, with the same preconditioner.
+- Add `shift_mode="mass"` (`hvp_shift_mode`) for Top-k, which weights the Schur damping by the
+  target masses. The default `"raw"` is unchanged.
+- Add notebooks for [Newton refinement](https://github.com/ot-triton-lab/flash-sinkhorn/blob/main/examples/advanced/plot_newton_refinement.ipynb)
+  and [Top-k Hessian-vector products](https://github.com/ot-triton-lab/flash-sinkhorn/blob/main/examples/advanced/plot_topk_hvp.ipynb).
+
+### Fixes
 
 - Fix the gradients of the dense `SamplesLoss` backends on Triton 3.1. With `num_stages=2` and
   `allow_tf32=True`, both defaults, the gradient with respect to `x` could be off by several
@@ -10,30 +39,11 @@
   NaN after the `scale` vector of `apply_plan_mat_flashstyle` could also corrupt Hessian-vector
   products with `allow_tf32=False`; this was seen with 2, 3, 17, 33, 65 and 513 target points.
   None of these errors was observed with Triton 3.4.
-- Add `preconditioner="topk"` for balanced Hessian-vector products (`hvp_preconditioner` in
-  `SamplesLoss`): a Chebyshev polynomial of the target overlaps from the largest plan entries
-  of each row, solved in FP64. `implicit_grad_x` and `implicit_grad_x_from_potentials` accept it
-  too.
-- Add `sinkhorn_newton`, a damped Newton refinement of balanced potentials in FP64 over all
-  pairs, with the same preconditioner.
-- Add `shift_mode="mass"` (`hvp_shift_mode`) for Top-k, which weights the Schur damping by the
-  target masses. The default `"raw"` is unchanged.
 - Tune the plan-matrix and HVP kernels separately for row scaling, `use_exp2`, `allow_tf32` and
   single-point clouds. A configuration tuned for one variant could be reused for another and
   exceed the GPU's shared memory. The keys also work with Triton 3.1.
 - Resume conjugate gradients in Hessian-vector products when rounding leaves the residual in
   original units just above the tolerance. These solves reported no convergence.
-- `SamplesLoss(backend="multiscale")` now defaults to alternating updates for coarse continuation
-  and sparse point updates of OT(x, y). Both stages may use over-relaxation. Sparse updates can
-  reuse block masks while keeping omitted mass bounded in exact arithmetic. Both methods use the
-  same acceptance check. Costs and potentials can differ from v0.4.2 at the same `tol`, which
-  targets the marginal error only. The same updates serve all three problems of a debiased cost.
-  Dense point updates and `solve_multiscale` called directly keep the symmetric updates. Pass
-  `fine_method="symmetric"` for the updates of v0.4.2.
-- `backend="multiscale"`: for more than 2^22 pairs, also estimate the error inside the coarse cells
-  that merge most before accepting. A coarse solution could be accepted with a large error on a few
-  points, for example two strays next to many copies of one point. Easy solves take 0.01 to 0.27 s
-  longer (2^19 to 2^23 points, A100).
 
 ## 0.4.2
 

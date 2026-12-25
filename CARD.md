@@ -18,12 +18,11 @@ It introduces a multiscale, block-sparse solver for large balanced 3-D point clo
 The `multiscale` backend returns forward costs or detached potentials. It does
 not support gradients or Hessian-vector products (HVPs).
 
-Python package version **0.4.2** uses Hub API version `1`. Its FS2 solver continues
-coarse updates while the marginal error proxy is still decreasing, up to 65,536
-extra updates. Fine refinement has its own stall check and an 8,192-update limit.
+Python package version **0.5.0** uses Hub API version `1`. Its FS2 solver uses
+alternating updates by default; pass `fine_method="symmetric"` for those of 0.4.2.
 Check `loss.last_multiscale_result.all_accepted` after a multiscale solve.
-See the [release notes](https://github.com/ot-triton-lab/flash-sinkhorn/blob/v0.4.2/CHANGELOG.md)
-for the stopping rules and the dense HVP changes.
+See the [release notes](https://github.com/ot-triton-lab/flash-sinkhorn/blob/v0.5.0/CHANGELOG.md)
+for the new defaults, the Top-k preconditioner and Newton refinement.
 
 Source code, documentation, and issues live in the GitHub repository:
 [ot-triton-lab/flash-sinkhorn](https://github.com/ot-triton-lab/flash-sinkhorn).
@@ -33,7 +32,8 @@ Source code, documentation, and issues live in the GitHub repository:
 ```python
 from kernels import get_kernel
 
-flash_sinkhorn = get_kernel("yexf308/flash-sinkhorn", version=1)
+flash_sinkhorn = get_kernel("yexf308/flash-sinkhorn", version=1,
+                            trust_remote_code=["yexf308/flash-sinkhorn"])
 loss = flash_sinkhorn.SamplesLoss(loss="sinkhorn", blur=0.1, debias=True)
 ```
 
