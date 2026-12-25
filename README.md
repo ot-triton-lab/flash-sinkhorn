@@ -136,11 +136,20 @@ MIT
 ## Verification and release
 
 Run `python -m pytest` to collect both test directories. CUDA cases skip when
-there is no GPU. The release workflow requires an isolated Linux CUDA runner
+there is no GPU. The workflow's GPU job requires an isolated Linux CUDA runner
 with Python 3.11 or later and a compatible PyTorch installation. Set the
 repository variable `FLASH_SINKHORN_GPU_RUNNER` to its runner label (default
-`gpu`). Fork pull requests run the CPU job only. Main builds require both
-jobs to pass for the tested SHA. Only the publishing step uses `HF_TOKEN`.
+`gpu`). Fork pull requests run the CPU job only. Main builds normally
+require both jobs to pass for the tested SHA. Only the publishing step uses `HF_TOKEN`.
+
+Without such a runner, check out the head of `main` in a clean directory on a CUDA
+machine and record `git rev-parse HEAD`. In a fresh environment, install the packages
+listed in the GPU job, run its command that prints the CUDA device, then run `python -m
+pytest -q`. If the device is found and all tests pass, with the CUDA tests run and not
+skipped, start the workflow by hand on `main` with the recorded SHA as `gpu_tested_sha`.
+The run skips the GPU job and still requires the CPU job, which rejects a SHA that is
+not the head of `main` when the run starts. Later pushes do not stop the run, and a
+re-run keeps its original commit.
 
 Forward and backward benchmark CSVs record `status`, exception details,
 the requested iteration count, package source and Git SHA when available.

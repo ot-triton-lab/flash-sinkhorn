@@ -15,6 +15,13 @@ on:
       - ".github/scripts/publish.py"
       - ".github/workflows/build-kernel.yml"
   workflow_dispatch:
+    inputs:
+      gpu_tested_sha:
+        description: >-
+          Full SHA of the main commit whose GPU tests passed on another machine.
+          Skips the gpu job. Leave empty to run it.
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -26,6 +33,16 @@ jobs:
     env:
       CUDA_VISIBLE_DEVICES: ""
     steps:
+      - name: Check the commit named as GPU-tested
+        if: github.event_name == 'workflow_dispatch' && inputs.gpu_tested_sha != ''
+        env:
+          TESTED: ${{ inputs.gpu_tested_sha }}
+        run: |
+          if [ "$TESTED" != "$GITHUB_SHA" ] || [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::gpu_tested_sha must be the full SHA of this run's commit on main ($GITHUB_SHA on $GITHUB_REF)."
+            exit 1
+          fi
+          echo "GPU tests for $GITHUB_SHA were reported as passed by $GITHUB_ACTOR; the gpu job is skipped." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
@@ -44,7 +61,10 @@ jobs:
   gpu:
     needs: cpu
     # Never run fork PRs on a private runner. Use a fresh, isolated runner for each job.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # A manual run that names its own commit as GPU-tested skips this job.
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && (github.event_name != 'workflow_dispatch' || inputs.gpu_tested_sha == '')
     runs-on: ${{ vars.FLASH_SINKHORN_GPU_RUNNER || 'gpu' }}
     timeout-minutes: 120
     steps:
@@ -61,7 +81,14 @@ jobs:
 
   build:
     needs: [cpu, gpu]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # !cancelled() lets this job run after a skipped gpu job, so every other condition is explicit.
+    if: >-
+      ${{ !cancelled()
+      && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      && needs.cpu.result == 'success'
+      && (needs.gpu.result == 'success'
+          || (github.event_name == 'workflow_dispatch' && needs.gpu.result == 'skipped'
+              && inputs.gpu_tested_sha == github.sha)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
