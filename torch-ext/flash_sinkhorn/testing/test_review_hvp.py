@@ -174,7 +174,7 @@ def test_no_autotuning_in_double_backward(monkeypatch):
     x = torch.zeros(1, 512, device="cuda", requires_grad=True)
     y = torch.zeros_like(x)
     y[0, -1] = 1.
-    loss = SamplesLoss(autotune=False, eps_list=[1.] * 3, allow_tf32=False)
+    loss = SamplesLoss(autotune=False, eps_list=[1.] * 3, allow_tf32=False, hvp_preconditioner="none")
     grad, = torch.autograd.grad(loss(x, y), x, create_graph=True)
     hv, = torch.autograd.grad((grad * y).sum(), x)
     torch.testing.assert_close(hv, 2 * y)
@@ -377,8 +377,9 @@ def test_fp64_row_and_column_tiling_matches_full_system(monkeypatch, cols, cost_
 @gpu
 @pytest.mark.parametrize("scale,seed", [(.01, 0), (.1, 0), (.1, 3), (1., 0)])
 def test_default_streaming_double_backward_budget(monkeypatch, scale, seed):
-    """Use the public API on the 4096 by 64 cases that used to exhaust CG."""
+    """Use the public API on the 4096 by 64 cases that used to exhaust CG, without room for a stored plan."""
     import warnings
+    import flash_sinkhorn.hvp as hvp_module
     import flash_sinkhorn._autograd as autograd
     from flash_sinkhorn import SamplesLoss
 
@@ -395,6 +396,7 @@ def test_default_streaming_double_backward_budget(monkeypatch, scale, seed):
         return product, info
 
     monkeypatch.setattr(autograd, "hvp_x_sqeuclid_from_potentials", record)
+    monkeypatch.setattr(hvp_module, "fits_in_memory", lambda *_: False)
     loss = SamplesLoss()
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message=".*conjugate gradients.*")
@@ -410,8 +412,10 @@ def test_default_streaming_double_backward_budget(monkeypatch, scale, seed):
 
 @gpu
 def test_auto_retry_budget_and_opt_out(monkeypatch):
+    import flash_sinkhorn.hvp as hvp_module
     from flash_sinkhorn.kernels._schur import TiledFP64Plan
 
+    monkeypatch.setattr(hvp_module, "fits_in_memory", lambda *_: False)  # the retry is for plans that do not fit
     gen = torch.Generator(device="cuda").manual_seed(7)
     x, y, v = [torch.randn(96, 3, device="cuda", generator=gen) for _ in range(3)]
     f = x.new_full((len(x),), -.1)

@@ -2,14 +2,14 @@
 Hessian-vector products at small blur: the Top-k preconditioner
 ===============================================================
 
-**When to use:** Hessian-vector products of a balanced OT cost are slow, inaccurate or do not converge because the
-blur is small. ``hvp_preconditioner="topk"`` solves their linear system in FP64 with a sparse preconditioner.
+**When to use:** Hessian-vector products of a balanced OT cost need many iterations because the blur is small.
+``hvp_preconditioner="topk"`` solves their linear system in FP64 with a sparse preconditioner.
 
 **What you will see:** time, iterations and error of the available preconditioners as the blur decreases, all on the
 same potentials; a case in eight dimensions where diagonal scaling is enough; the bias of the default shift; and why
 the potentials must converge before any of this matters.
 
-**Version:** this example needs flash-sinkhorn 0.5.0 or newer.
+**Version:** this example needs a version newer than 0.5.0, where the default changed.
 """
 
 # %%
@@ -67,18 +67,16 @@ def hvp(x, y, f_hat, g_hat, v, blur, **options):
 
 
 # %%
-# Four ways to solve the same system
-# ----------------------------------
-# ``"none"`` is plain CG in FP32. ``"auto"``, the default, can use the diagonal and retry in FP64, but only for smaller
-# problems: at 10,000 points per side it does the same as ``"none"``. ``"topk"`` keeps the 40 largest entries of each
-# plan row to build a polynomial preconditioner, and evaluates the full plan and CG in FP64. With ``topk=1`` it reduces
-# to diagonal (Jacobi) scaling in FP64, so the last two methods differ only in the preconditioner. All methods return
+# Three ways to solve the same system
+# -----------------------------------
+# ``"none"`` is plain CG in FP32 and evaluates the plan again in every iteration. ``"auto"``, the default, stores the
+# plan in FP64 if it fits in half of the free GPU memory, and scales CG by the diagonal (Jacobi). ``"topk"`` also works
+# in FP64 and keeps the 40 largest entries of each plan row to build a polynomial preconditioner. All methods return
 # FP32 here, like the direction v. The reference solves the same system in FP64 to 1e-11. Times are the median of three
 # calls after a first call that compiles the kernels.
 methods = {
     "none (FP32)": dict(preconditioner="none"),
     "auto (default)": dict(preconditioner="auto"),
-    "Jacobi (FP64)": dict(preconditioner="topk", topk=1),
     "Top-40 (FP64)": dict(preconditioner="topk"),
 }
 
@@ -109,21 +107,19 @@ def compare(d, blurs):
 # %%
 # Two dimensions, decreasing blur
 # -------------------------------
-# At blur 0.05 both FP32 runs report convergence, yet their product is 4.8% away from the reference; at 0.03 they use
-# all 300 iterations without converging. The two FP64 methods stay within about 1e-6. They are also faster here: at
-# this size they store the plan and reuse it in every iteration, while the FP32 runs evaluate it again each time. From
-# blur 0.2 to 0.03, Jacobi scaling needs 22, 43, 81 and 201 iterations, and Top-40 needs 17, 27, 34 and 33. A Top-40
-# iteration costs more and the preconditioner has to be built, so Jacobi scaling is the faster of the two down to blur
-# 0.05 and Top-40 at 0.03.
+# At blur 0.05 the FP32 run reports convergence, yet its product is 4.8% away from the reference; at 0.03 it uses all
+# 300 iterations without converging. The two FP64 methods stay within about 1e-6. They are also faster here, because
+# they reuse the stored plan. From blur 0.2 to 0.03, the default needs 22, 43, 81 and 201 iterations, and Top-40 needs
+# 17, 27, 34 and 33. A Top-40 iteration costs more and the preconditioner has to be built, so the default is the faster
+# of the two down to blur 0.05 and Top-40 at 0.03.
 blurs_2d = [0.2, 0.1, 0.05, 0.03]
 results_2d = compare(2, blurs_2d)
 
 # %%
 # Eight dimensions, moderate blur
 # -------------------------------
-# Here all four methods converge within 16 iterations and the FP32 error stays below 1e-4, so the default is a
-# reasonable choice. The polynomial does not pay: Top-40 saves a few iterations over Jacobi scaling and still takes
-# longer. If you want FP64 accuracy on such a problem, use ``topk=1``.
+# Here all methods converge within 16 iterations, and the polynomial does not pay: Top-40 saves a few iterations over
+# the default and still takes longer. Even FP32 stays below an error of 1e-4.
 blurs_8d = [0.5, 0.3, 0.2]
 results_8d = compare(8, blurs_8d)
 
@@ -171,10 +167,10 @@ print(f"Newton potentials with Top-40: relative error {((refined - unshifted).no
 # %%
 # Figure
 # ------
-styles = dict(zip(methods, ((SOURCE, "o--"), ("0.45", "x:"), (ARROW, "^-"), (TARGET, "s-"))))
+styles = dict(zip(methods, ((SOURCE, "o--"), (ARROW, "^-"), (TARGET, "s-"))))
 fig, axes = plt.subplots(1, 3, figsize=(13.0, 3.8))
 panels = ((axes[0], blurs_2d, results_2d, 0, "seconds", "2-D: time"),
-          (axes[1], blurs_2d, results_2d, 1, "relative error", "2-D: error (none and auto coincide)"),
+          (axes[1], blurs_2d, results_2d, 1, "relative error", "2-D: error"),
           (axes[2], blurs_8d, results_8d, 0, "seconds", "8-D: time"))
 for ax, blurs, results, column, label, title in panels:
     for name, (color, style) in styles.items():
