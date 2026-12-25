@@ -6,6 +6,10 @@
   tolerances of `1e-6`, like the HVP. With `preconditioner="topk"` they stay at `1e-8`. FP32 residual
   checks often failed at the old `1e-8`. The solver then reported no convergence, and for balanced
   problems the returned vector was often inaccurate.
+- Prevent drift along the constant mode in balanced FP32 Hessian-vector products. When both CG
+  tolerances were below what FP32 can reach, such as `1e-8`, the returned vector could be wrong by
+  orders of magnitude. Such a solve can still report no convergence, and its accuracy depends on
+  the conditioning.
 
 ## 0.5.0
 

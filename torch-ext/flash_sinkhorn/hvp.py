@@ -428,8 +428,18 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
         active_v = torch.where(plan.active_y, v, 0.)
         return active_v - plan.active_y * (active_v.sum() / active_count)
 
+    # The projected system is singular along the constant mode. Below the rounding floor, FP32 CG drifted along it
+    # until the solution was lost. Give that mode the mean active target mass plus the shift as its curvature.
+    # It does not change the solution, because the right-hand side has no component there.
+    pin = b_hat.sum() / active_count + eps_f * tau2 if is_balanced and x.dtype == torch.float32 else None
+
+    def constant_part(v):
+        # Not v - project(v): that difference is mostly rounding.
+        return plan.active_y * (torch.where(plan.active_y, v, 0.).sum() / active_count)
+
     def linear_op(v, exact=False):
-        return project(schur(project(v), exact))
+        out = project(schur(project(v), exact))
+        return out if pin is None else out + pin * constant_part(v)
 
     if mode == "auto" and (max_cg_iter <= 32 or not TiledFP64Plan.within_auto_budget(len(x), len(y))):
         mode = "none"
@@ -449,7 +459,7 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
                 eps_f * tau2, k=topk)
         sparse = plan.topk_setup[1]
 
-    def precondition(v):
+    def projected_precondition(v):
         if mode == "topk":
             return sparse(v)
         if mode in ("auto", "schur"):
@@ -464,6 +474,11 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
                 term = plan.coupling(term, diag_x) / denom
                 result = result + term
         return project(result)
+
+    def precondition(v):
+        z = projected_precondition(v)
+        # Invert the added curvature too. Otherwise the search directions lose the mode that the operator now sees.
+        return z if pin is None else z + constant_part(v) / pin
 
     # Apply the same projection to the solve, warm start and convergence
     # test. With one active target the subspace is exactly zero-dimensional.
