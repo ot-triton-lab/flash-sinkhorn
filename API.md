@@ -371,6 +371,8 @@ For a balanced potential loss, remove zero-mass points first and ensure
 `sum(grad_f) == sum(grad_g)` so the derivative is invariant to a gauge shift.
 The inverse coordinate HVP requires a positive definite coordinate Hessian.
 The returned information flags nonpositive curvature and failed inner solves.
+The inner solves of the inverse HVP default to `preconditioner="auto"` and tolerances of
+`1e-6`, or `1e-8` with `"topk"`, which solves in FP64. FP32 residual checks often fail at `1e-8`.
 
 The implicit gradient functions default to `preconditioner="none"`. With
 `preconditioner="topk"` they solve the adjoint in FP64 and return FP64 if
