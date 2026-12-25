@@ -93,13 +93,18 @@ def show(values):
 # Curvature at the start
 # ----------------------
 # On a quadratic with positive curvature, gradient descent is stable for steps below 2 / lambda_max, where lambda_max
-# is the largest eigenvalue of the Hessian. The smallest eigenvalue is close to zero at the start, and it moves with
-# the accuracy of the solve (compare the default schedule): a Newton step, which divides the gradient by the
-# curvature, would be large and its direction unreliable.
+# is the largest eigenvalue of the Hessian, and all schedules agree on it to about 10%. The smallest eigenvalue is
+# close to zero and needs far more: after 1,000 iterations at the final eps (marginal error 0.1%) it even changes sign.
+# A Newton step, which divides the gradient by the curvature, would be large and its direction unreliable. Newer
+# versions warn here that the potentials of the first two solves have a marginal error above 1%.
 H = timed("Hessian from 6 Hessian-vector products", lambda: hessian(careful, theta0))
 lambda_max = eigenvalues(H).max().item()
 print(f"eigenvalues at the start: {show(eigenvalues(H))}")
 print(f"the same with the default schedule: {show(eigenvalues(hessian(default, theta0)))}")
+annealing = [8.0 * 0.81 ** k for k in range(80) if 8.0 * 0.81 ** k > 0.05 ** 2]
+converged = SamplesLoss(half_cost=True, debias=False, backend="symmetric", allow_tf32=False, autotune=False,
+                        eps_list=annealing + [0.05 ** 2] * 1000)
+print(f"the same after 1,000 iterations at the final eps: {show(eigenvalues(hessian(converged, theta0)))}")
 
 
 # %%

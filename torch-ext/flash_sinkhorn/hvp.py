@@ -18,7 +18,7 @@ __all__ = [
 
 from .cg import CGInfo, conjugate_gradient
 from .kernels._schur import TiledFP64Plan, TransportPlan, device_cg
-from .kernels._topk import FP64Plan, topk_preconditioner
+from .kernels._topk import FP64Plan, fits_in_memory, topk_preconditioner
 from .kernels._common import log_weights, validate_iterations
 # Import FlashSinkhorn for the solver (no longer using deprecated geomloss module)
 from .kernels.sinkhorn_flashstyle_sqeuclid import (
@@ -28,6 +28,7 @@ from .kernels.sinkhorn_flashstyle_sqeuclid import (
 
 # Reserve at least half of the CG budget for a possible FP64 retry.
 _AUTO_FP32_STEPS = 64
+_AUTO_MIN_BUDGET = 32  # with fewer iterations auto stays with plain FP32 CG
 
 
 @dataclass(frozen=True)
@@ -38,10 +39,10 @@ class HvpInfo:
     by the square roots of the realized target masses. For balanced problems,
     cg_initial_residual is the projected starting norm. cg_residual and
     cg_relative_residual describe the full equation. With multiple active
-    targets, Top-k checks the full residual against cg_tolerance. Other
+    targets, Top-k and the stored solve of auto check the full residual against cg_tolerance. Other
     balanced solves check the projected residual. Relaxed solves do
-    not project. cg_iters includes both phases when auto retries. Only the
-    retry contributes to cg_fp64_iters, even when Top-k runs in FP64.
+    not project. cg_iters includes both phases when auto retries.
+    cg_fp64_iters counts the FP64 iterations of auto, not those of Top-k.
     For Top-k, degree zero means projected Jacobi except for "invalid
     diagonal", which uses the projector alone.
     """
@@ -59,6 +60,8 @@ class HvpInfo:
     cg_fp64_iters: int = 0
     topk_degree: int = 0
     topk_fallback: str = ""
+    # Larger L1 marginal error of the differentiated plan, relative to the total mass. Set by SamplesLoss.
+    marginal_l1: Optional[float] = None
 
 
 def geomloss_to_ott_potentials(
@@ -214,7 +217,8 @@ def hvp_x_sqeuclid_from_potentials(
     cg_backend: Optional[str] = None,
     shift_mode: str = "raw",
     topk: int = 40,
-    _plan: Optional[FP64Plan] = None,
+    _plan: Optional[FP64Plan | bool] = None,
+    _weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, HvpInfo] | Tuple[torch.Tensor, torch.Tensor, HvpInfo]:
     """OTT-Hessian-style HVP w.r.t x using streaming transport primitives.
 
@@ -245,10 +249,13 @@ def hvp_x_sqeuclid_from_potentials(
     cg_atol : float
         Absolute tolerance for the unit-norm Schur right-hand side.
     preconditioner : str
-        "auto" can use the Schur diagonal in FP32 and retry in tiled
-        FP64 for balanced, damped streaming systems when the
-        iteration budget exceeds 32 and each sweep needs at most 64 tiles
-        of 256 by 4096 pairs. "none", "jacobi" and "neumann" stay in FP32.
+        "auto" solves balanced, damped streaming systems in FP64 with a
+        stored plan and Jacobi scaling, if the plan (8 n m bytes) takes at
+        most half of the free CUDA memory and the iteration budget exceeds
+        32. The result is still FP32 and detached. Otherwise it can use the Schur
+        diagonal in FP32 and retry in tiled FP64, when each sweep needs at
+        most 64 tiles of 256 by 4096 pairs. "none", "jacobi" and "neumann"
+        stay in FP32 and do not store the plan.
         "topk" solves balanced systems in FP64 with a Chebyshev polynomial of
         the overlaps between targets, estimated from the ``topk`` largest entries
         of each plan row. It returns FP64 when A is FP64. It stores the plan when
@@ -279,6 +286,7 @@ def hvp_x_sqeuclid_from_potentials(
     if backend not in ("streaming", "batched", "compiled", "dense"):
         raise ValueError("Unknown CG backend.")
     mode = str(preconditioner).lower() if use_preconditioner else "none"
+    preconditioner_is_auto = mode == "auto"
     if mode not in ("auto", "none", "jacobi", "neumann", "topk") or precond_terms < 0:
         raise ValueError("Use auto, none, jacobi, neumann or topk with nonnegative precond_terms.")
     if shift_mode not in ("raw", "mass"):
@@ -301,8 +309,24 @@ def hvp_x_sqeuclid_from_potentials(
         backend=backend, rho_x=rho_x, rho_y=rho_y, tau2=tau2, lambda_indef=lambda_indef,
         return_components=return_components, max_cg_iter=max_cg_iter, cg_rtol=cg_rtol, cg_atol=cg_atol,
         cg_stabilise_every=cg_stabilise_every, mode=mode, precond_terms=precond_terms, cg_x0=cg_x0,
-        mass_shift=shift_mode == "mass", topk=int(topk),
+        mass_shift=shift_mode == "mass", topk=int(topk), weights=_weights,
     )
+    if mode == "auto" and max_cg_iter > _AUTO_MIN_BUDGET and _plan is not False:
+        with torch.no_grad():
+            stored = _plan or _stored_plan(x, y, f_hat, g_hat, eps=eps, cost_scale=cost_scale)
+            products = None
+            if stored is not None:
+                try:
+                    *products, info = _hvp_from_plan(stored, A, **dict(solve, mode="topk", topk=1))
+                    products = [part.float() for part in products]
+                except torch.cuda.OutOfMemoryError:
+                    if _plan is not None:
+                        raise  # the caller must not change its operator midway
+                    products = None
+        # Leave the exception handler before falling back to release its traceback.
+        del stored
+        if products is not None:
+            return (*products, replace(info, cg_fp64_iters=info.cg_iters))
     if mode == "topk":
         with torch.no_grad():
             plan = _plan or FP64Plan(x, y, f_hat, g_hat, eps=eps, cost_scale=cost_scale,
@@ -323,13 +347,45 @@ def hvp_x_sqeuclid_from_potentials(
                          allow_tf32=allow_tf32, use_exp2=use_exp2, autotune=autotune,
                          block_m=block_m, block_n=block_n, block_k=block_k, num_warps=num_warps,
                          num_stages=num_stages)
+    if preconditioner_is_auto:
+        # Like the stored path. Triton products have no backward, so a graph through A would be incomplete.
+        with torch.no_grad():
+            return _hvp_from_plan(plan, A, **solve)
     return _hvp_from_plan(plan, A, **solve)
+
+
+def _stored_plan(x, y, f_hat, g_hat, *, eps, cost_scale):
+    """The FP64 plan for preconditioner="auto", or None if it does not fit or an active point has too little mass."""
+    if not x.is_cuda:
+        return None
+    try:
+        if not fits_in_memory(x.device, len(x) * len(y)):
+            return None
+        plan = FP64Plan(x.detach(), y.detach(), f_hat.detach(), g_hat.detach(), eps=eps, cost_scale=cost_scale,
+                        cache=True)
+        # The solve reuses these marginals, so it cannot reject masses that pass here.
+        plan.marginals = plan.apply(torch.ones_like(plan.g), 1), plan.apply(torch.ones_like(plan.f), 0)
+        return plan if _enough_mass(plan, *plan.marginals) else None
+    except torch.cuda.OutOfMemoryError:
+        return None
+
+
+def _enough_mass(plan, a_hat, b_hat):
+    """Whether both supports are nonempty and each active point has the mass that Top-k needs."""
+    floor = _mass_floor(plan.eps)
+    bad_x = plan.active_x & (~torch.isfinite(a_hat) | (a_hat < floor))
+    bad_y = plan.active_y & (~torch.isfinite(b_hat) | (b_hat < floor))
+    return not bool(bad_x.any() | bad_y.any() | ~plan.active_x.any() | ~plan.active_y.any())
+
+
+def _mass_floor(eps):
+    return max(1e-12, float(eps) * 1e-10)
 
 
 def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol, cg_atol,
                    lambda_indef=1., return_components=False, cg_stabilise_every=0,
                    mode="none", precond_terms=3, cg_x0=None, previous_step=None,
-                   mass_shift=False, topk=40):
+                   mass_shift=False, topk=40, weights=None):
     x, y = plan.x, plan.y
     eps_f, cost_scale = plan.eps, plan.cost_scale
     if A.shape != x.shape or A.device != x.device:
@@ -337,16 +393,18 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
     if cg_x0 is not None and (cg_x0.shape != (len(y),) or cg_x0.device != x.device):
         raise ValueError("cg_x0 must have one entry per target on the input device.")
     A = A.to(x.dtype).masked_fill(~plan.active_x[:, None], 0.)
-    a_hat = plan.apply(torch.ones_like(plan.g), 1)
-    b_hat = plan.apply(torch.ones_like(plan.f), 0)
+    a_hat, b_hat = getattr(plan, "marginals", None) or (
+        plan.apply(torch.ones_like(plan.g), 1), plan.apply(torch.ones_like(plan.f), 0))
     is_balanced = rho_x is None and rho_y is None
-    floor = max(1e-12, eps_f * 1e-10)
+    floor = _mass_floor(eps_f)
+    marginal_l1 = None
+    if weights is not None:
+        errors = torch.stack([(w_hat - w).abs().sum() / w.sum() for w_hat, w in zip((a_hat, b_hat), weights)])
+        marginal_l1 = float(errors.amax())
     diag_x = a_hat.clamp_min(floor) * (1. if rho_x is None else 1. + eps_f / rho_x)
     denom = b_hat.clamp_min(floor) * (1. if rho_y is None else 1. + eps_f / rho_y)
     if mode == "topk":
-        bad_x = plan.active_x & (~torch.isfinite(a_hat) | (a_hat < floor))
-        bad_y = plan.active_y & (~torch.isfinite(b_hat) | (b_hat < floor))
-        if bool(bad_x.any() | bad_y.any() | ~plan.active_x.any() | ~plan.active_y.any()):
+        if not _enough_mass(plan, a_hat, b_hat):
             raise ValueError(
                 "Top-k requires nonempty support and finite positive mass "
                 f"of at least {floor:g} at every active point."
@@ -441,7 +499,7 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
         out = project(schur(project(v), exact))
         return out if pin is None else out + pin * constant_part(v)
 
-    if mode == "auto" and (max_cg_iter <= 32 or not TiledFP64Plan.within_auto_budget(len(x), len(y))):
+    if mode == "auto" and (max_cg_iter <= _AUTO_MIN_BUDGET or not TiledFP64Plan.within_auto_budget(len(x), len(y))):
         mode = "none"
 
     if mode in ("auto", "schur"):
@@ -449,7 +507,7 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
         # The damping is a lower bound on the balanced diagonal.
         diagonal = plan.schur_diagonal(diag_x, denom).clamp_min(eps_f * tau2)
         inv = diagonal.reciprocal().masked_fill(~plan.active_y, 0.)
-        weights = inv / inv.sum().clamp_min(torch.finfo(inv.dtype).tiny)
+        projection_weights = inv / inv.sum().clamp_min(torch.finfo(inv.dtype).tiny)
     if mode == "topk":
         # One setup serves every direction at a fixed plan, shift and width.
         key = (float(tau2), bool(mass_shift), topk)
@@ -464,7 +522,7 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
             return sparse(v)
         if mode in ("auto", "schur"):
             t = v * inv
-            return t - weights * t.sum()
+            return t - projection_weights * t.sum()
         # PCG on S with M^-1 = sum_k (D^-1 K)^k D^-1, K=P.T diag_x^-1 P.
         # Each term is symmetric. Jacobi is just the zeroth term.
         term = project(v) / denom
@@ -597,7 +655,7 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
                 max_cg_iter=max_cg_iter - cg_info.cg_iters, cg_atol=cg_atol, cg_rtol=cg_rtol,
                 lambda_indef=lambda_indef, return_components=return_components,
                 cg_stabilise_every=cg_stabilise_every, mode="schur", cg_x0=cg_x0,
-                previous_step=None if cg_info.breakdown else (z2, projected_error),
+                previous_step=None if cg_info.breakdown else (z2, projected_error), weights=weights,
             )
         info = replace(refined, cg_iters=cg_info.cg_iters + refined.cg_iters,
                        cg_fp64_iters=refined.cg_iters)
@@ -637,6 +695,7 @@ def _hvp_from_plan(plan, A, *, backend, rho_x, rho_y, tau2, max_cg_iter, cg_rtol
         diagnostic_msg=cg_info.breakdown,
         topk_degree=sparse.degree if mode == "topk" else 0,
         topk_fallback=sparse.fallback if mode == "topk" else "",
+        marginal_l1=marginal_l1,
     )
 
     if mode == "topk" and not return_components:
@@ -736,6 +795,7 @@ def hvp_x_sqeuclid(
     )
 
 
+@torch.no_grad()
 def inverse_hvp_x_sqeuclid_from_potentials(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -773,6 +833,7 @@ def inverse_hvp_x_sqeuclid_from_potentials(
 
     Requires a positive definite coordinate Hessian. CG stops on nonpositive
     curvature. Use implicit_grad_x for derivatives of a loss on the potentials.
+    The result is detached.
 
     Parameters
     ----------
@@ -837,13 +898,18 @@ def inverse_hvp_x_sqeuclid_from_potentials(
     gr_flat = gr.float().reshape(-1)
 
     failed_inner = 0
-    # Top-k stores its plan and sparse setup on this object, so build it once.
+    # Top-k and auto store the plan and their setup on this object, so build it once.
     shared = None
-    if use_preconditioner and str(preconditioner).lower() == "topk":
+    mode = str(preconditioner).lower() if use_preconditioner else "none"
+    is_topk = mode == "topk"
+    if is_topk:
         shared = FP64Plan(x.detach(), y.detach(), f_hat.detach(), g_hat.detach(), eps=eps, cost_scale=cost_scale)
     elif shift_mode == "mass":
         raise ValueError('shift_mode="mass" requires preconditioner="topk" and use_preconditioner=True.')
-    inner_tol = 1e-6 if shared is None else 1e-8  # Top-k solves in FP64
+    elif mode == "auto" and rho_x is None and rho_y is None and tau2 > 0 and max_inner_iter > _AUTO_MIN_BUDGET:
+        # Decide once. False keeps every inner solve on the path without a stored plan.
+        shared = _stored_plan(x, y, f_hat, g_hat, eps=eps, cost_scale=cost_scale) or False
+    inner_tol = 1e-8 if is_topk else 1e-6  # Top-k always solves in FP64
     inner_rtol = inner_tol if inner_rtol is None else inner_rtol
     inner_atol = inner_tol if inner_atol is None else inner_atol
 
@@ -880,16 +946,29 @@ def inverse_hvp_x_sqeuclid_from_potentials(
         failed_inner += int(not inner.cg_converged)
         return hvp_result.reshape(-1)
 
-    # Solve H @ z = gr using CG
-    z_flat, cg_info = conjugate_gradient(
-        hvp_matvec,
-        gr_flat,
-        max_iter=max_outer_iter,
-        rtol=outer_rtol,
-        atol=outer_atol,
-        preconditioner=None,
-        stabilise_every=cg_stabilise_every,
-    )
+    def solve_outer():
+        # Solve H @ z = gr using CG
+        return conjugate_gradient(
+            hvp_matvec,
+            gr_flat,
+            max_iter=max_outer_iter,
+            rtol=outer_rtol,
+            atol=outer_atol,
+            preconditioner=None,
+            stabilise_every=cg_stabilise_every,
+        )
+
+    solved = None
+    try:
+        solved = solve_outer()
+    except torch.cuda.OutOfMemoryError:
+        if mode != "auto" or not shared:
+            raise
+    if solved is None:
+        # Start over without the stored plan, so that all products use one operator.
+        shared, failed_inner = False, 0
+        solved = solve_outer()
+    z_flat, cg_info = solved
 
     z = z_flat.reshape(n, d)
     return z, HvpInfo(

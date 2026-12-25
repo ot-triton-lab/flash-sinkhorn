@@ -31,6 +31,10 @@ from .kernels.sinkhorn_flashstyle_sqeuclid import (
 # ---------------------------------------------------------------------------
 
 
+# Double backward warns above this marginal error. Smaller errors do not guarantee an accurate product.
+HVP_MARGINAL_WARNING = 0.01
+
+
 @dataclass(frozen=True)
 class _SinkhornConfig:
     """Frozen snapshot of SamplesLoss configuration.
@@ -269,7 +273,19 @@ class _SinkhornGradFn(torch.autograd.Function):
                     block_k=ctx.block_k,
                     num_warps=int(ctx.num_warps or 4),
                     num_stages=ctx.num_stages,
+                    _weights=(a, b),
                 )
+                if ctx.rho_x is None and ctx.rho_y is None and info.marginal_l1 > HVP_MARGINAL_WARNING:
+                    # Without the measured value the text is constant, so a loop prints it once by default.
+                    warnings.warn(
+                        "Hessian-vector product: the Sinkhorn potentials have not converged (marginal L1 error "
+                        f"above {HVP_MARGINAL_WARNING:.0%} of the mass). The product assumes converged potentials, "
+                        "so its error can be much larger than that. Iterate longer (repeat the final eps in "
+                        "eps_list, or raise n_iters of the alternating backend), or refine the potentials with "
+                        "sinkhorn_newton and call hvp_x_sqeuclid_from_potentials.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
                 if not info.cg_converged:
                     warnings.warn(
                         f"Hessian-vector product: conjugate gradients did not confirm convergence after "

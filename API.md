@@ -218,28 +218,45 @@ They cannot enable double backward on FS2.
 | `hvp_max_cg_iter` | `int` | `300` | Max CG iterations for HVP solve. |
 | `hvp_cg_rtol` | `float` | `1e-6` | Relative tolerance for CG. |
 | `hvp_cg_atol` | `float` | `1e-6` | Absolute tolerance on the normalized Schur system after projection, when applicable. |
-| `hvp_preconditioner` | `str` | `"auto"` | Automatic FP64 retry for difficult balanced solves. Choose `"none"`, `"jacobi"` or `"neumann"` for FP32 only, or `"topk"` for a sparse Chebyshev preconditioner in FP64 (see below). |
+| `hvp_preconditioner` | `str` | `"auto"` | FP64 with a stored plan for balanced problems, if it fits in memory. Choose `"none"`, `"jacobi"` or `"neumann"` for FP32 only, or `"topk"` for a sparse Chebyshev preconditioner in FP64 (see below). |
 | `hvp_shift_mode` | `str` | `"raw"` | For balanced OT, `"raw"` adds `eps * hvp_tau2` to the target Schur diagonal. `"mass"` multiplies this shift by each realized target mass and requires `hvp_preconditioner="topk"`, with `hvp_topk=1` for Jacobi scaling. Relaxed problems ignore the raw shift. |
 | `hvp_topk` | `int` | `40` | Entries kept per plan row by `hvp_preconditioner="topk"`. |
 
-With `"auto"`, the FP64 retry is available for balanced streaming HVPs with positive
-`hvp_tau2`, more than 32 iterations in the budget and at most 64 tiles per sweep
-(`ceil(n / 256) * ceil(m / 4096) <= 64`). Larger problems and other ineligible calls
-keep the full iteration budget for unpreconditioned FP32.
+With `"auto"`, balanced streaming HVPs with positive `hvp_tau2` and more than 32 iterations in the
+budget evaluate the plan once in FP64, store it, and solve with Jacobi scaling. This removes FP32
+errors that the residual does not show: at small blur, streaming FP32 products were off by up to
+24% while CG reported convergence. The plan takes `8 * n * m` bytes (0.75 GiB for 10,000 points per
+side) and is stored only if that is at most half of the free CUDA memory; the solve needs some more
+for its workspace. Every HVP, and every item of a batch, builds it again. The low-level function
+returns FP32. On an A100 this was usually faster than streaming. It was not measured on GPUs
+with slow FP64, such as most consumer cards; `"none"` and `"jacobi"` avoid FP64 and the memory.
+
+If the plan does not fit, its allocation fails, or an active point has almost no mass, `"auto"`
+streams the plan in FP32 and can retry in FP64. The retry needs at most 64 tiles per sweep
+(`ceil(n / 256) * ceil(m / 4096) <= 64`). Larger problems keep the full iteration budget for
+unpreconditioned FP32.
 
 Eligible solves use the Schur diagonal as a preconditioner. They start in FP32 for up to
 64 steps or half the iteration budget, whichever is smaller. If the recomputed residual
 misses the target, the remaining budget goes to an FP64 retry. This pass evaluates the
 plan products, right-hand side and HVP contraction in FP64 using the same coordinates and
-potentials. Even with `allow_tf32=True`, the retry uses FP64 dot products, so the resulting
-plan can differ from the FP32 phase.
+potentials.
+
+Other balanced calls stay in FP32. FP64 passes ignore `allow_tf32=True`, so their plan can differ
+from an FP32 one.
 
 The retry checks the FP32 iterate against the FP64 system. It can reuse the iterate if
 it improves on the original starting residual and the change in projected residual
 between precisions is smaller than the FP32 residual itself. Otherwise it restarts
 from the original guess. The tolerance still uses the original guess evaluated in the
 final precision. The output stays FP32. A retry can be substantially slower. To disable
-it, set `hvp_preconditioner="none"` or `hvp_use_preconditioner=False`.
+all FP64 work, set `hvp_preconditioner="none"` or `hvp_use_preconditioner=False`.
+
+An HVP assumes converged potentials. For balanced problems, the double backward of `SamplesLoss`
+warns when the plan it differentiates has a marginal L1 error above 1% of the mass. The error of
+the product can be many times larger, and a smaller marginal error is no guarantee. Iterate longer
+(repeat the final eps in `eps_list`, or raise `n_iters` of the alternating backend), or use
+`sinkhorn_newton` with the low-level HVP.
 
 `"topk"` approximates off-diagonal overlaps from up to `hvp_topk` entries per row.
 It uses the full diagonal with the chosen shift, or a preconditioner-only shift of
@@ -371,8 +388,8 @@ For a balanced potential loss, remove zero-mass points first and ensure
 `sum(grad_f) == sum(grad_g)` so the derivative is invariant to a gauge shift.
 The inverse coordinate HVP requires a positive definite coordinate Hessian.
 The returned information flags nonpositive curvature and failed inner solves.
-The inner solves of the inverse HVP default to `preconditioner="auto"` and tolerances of
-`1e-6`, or `1e-8` with `"topk"`, which solves in FP64. FP32 residual checks often fail at `1e-8`.
+The inner solves of the inverse HVP default to `preconditioner="auto"`, which stores one plan for
+all of them if it fits, and to tolerances of `1e-6`, or `1e-8` with `"topk"`. FP32 residual checks often fail at `1e-8`.
 
 The implicit gradient functions default to `preconditioner="none"`. With
 `preconditioner="topk"` they solve the adjoint in FP64 and return FP64 if
@@ -417,11 +434,11 @@ loses digits in the pairwise costs, also in FP64, and `cg_converged` does not de
   there is no projection and the discarded norm is zero.
 - `cg_tolerance` is the larger of `cg_atol` times the projected right-hand-side norm
   and `cg_rtol` times the projected starting residual norm. Top-k
-  with multiple active targets checks `cg_residual`. Other balanced solves check
+  with multiple active targets, also as the stored solve of `"auto"`, checks `cg_residual`. Other balanced solves check
   `cg_projected_residual`. A balanced problem with a single active target has
   a zero-dimensional solve, even if the raw equation contains rounding error.
 - `cg_iters` counts all iterations within the original budget. `cg_fp64_iters`
-  counts those spent on the optional retry. Residuals describe the final solve.
+  counts those that `"auto"` spent in FP64. Residuals describe the final solve.
 
 ### Newton Refinement
 

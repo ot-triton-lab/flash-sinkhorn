@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- The default `hvp_preconditioner="auto"` now solves in FP64 with a stored plan and Jacobi scaling, if
+  the plan fits in half of the free GPU memory (0.75 GiB for 10,000 points per side). This applies to
+  balanced streaming solves with positive damping and more than 32 iterations in the budget.
+  Streaming FP32 products were off by up to 24% at small blur while the solver reported convergence.
+  The low-level function still returns FP32. Pass `"none"` or `"jacobi"` to avoid FP64 and the memory.
+- `inverse_hvp_x_sqeuclid_from_potentials` returns a detached vector. A backward through it was
+  incomplete.
+- The double backward of `SamplesLoss` warns when the potentials of a balanced problem have a marginal
+  error above 1%, because the product can then be off by far more.
 - `inverse_hvp_x_sqeuclid_from_potentials` now defaults to `preconditioner="auto"` and inner
   tolerances of `1e-6`, like the HVP. With `preconditioner="topk"` they stay at `1e-8`. FP32 residual
   checks often failed at the old `1e-8`. The solver then reported no convergence, and for balanced
