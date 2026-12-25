@@ -9,9 +9,7 @@ blur is small. ``hvp_preconditioner="topk"`` solves their linear system in FP64 
 same potentials; a case in eight dimensions where diagonal scaling is enough; the bias of the default shift; and why
 the potentials must converge before any of this matters.
 
-**Version:** this example needs a version newer than 0.4.2. Until the next release, install the package from the
-main branch:
-``pip install --upgrade "flash-sinkhorn[notebooks] @ git+https://github.com/ot-triton-lab/flash-sinkhorn"``.
+**Version:** this example needs flash-sinkhorn 0.5.0 or newer.
 """
 
 # %%

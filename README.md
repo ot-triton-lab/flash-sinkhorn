@@ -19,8 +19,8 @@ introduces the multiscale, block-sparse solver.
 Dense backends support balanced and relaxed-marginal OT, gradients, supported Hessian-vector products,
 and transport-plan application. A streaming c-transform supports semi-dual objectives.
 
-**v0.4.2** fixes high-dimensional Hessian-vector products, adds marginal stopping checks
-for balanced OT, and extends FS2 refinement for tighter tolerances.
+**v0.5.0** speeds up many FS2 solves with alternating updates, tightens the acceptance check, and adds a
+Top-k preconditioner for Hessian-vector products and Newton refinement of potentials at small blur.
 [Release notes](https://github.com/ot-triton-lab/flash-sinkhorn/blob/main/CHANGELOG.md).
 
 ## Install
@@ -89,12 +89,13 @@ Install `kernels` with pip, then load the [Hub package](https://huggingface.co/k
 ```python
 from kernels import get_kernel
 
-flash_sinkhorn = get_kernel("yexf308/flash-sinkhorn", version=1)
+flash_sinkhorn = get_kernel("yexf308/flash-sinkhorn", version=1,
+                            trust_remote_code=["yexf308/flash-sinkhorn"])
 loss = flash_sinkhorn.SamplesLoss(blur=0.1, half_cost=True, debias=True)
 ```
 
-The Hub uses API version `1`. This release has Python package version `0.4.2`.
-Check `flash_sinkhorn.__version__` after loading.
+`trust_remote_code` names the repository whose code you allow to run; review it first. The Hub uses API
+version `1` and can be behind PyPI, so check `flash_sinkhorn.__version__` after loading.
 
 ## Citation
 
