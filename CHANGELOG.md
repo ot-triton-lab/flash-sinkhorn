@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `inverse_hvp_x_sqeuclid_from_potentials` now defaults to `preconditioner="auto"` and inner
+  tolerances of `1e-6`, like the HVP. With `preconditioner="topk"` they stay at `1e-8`. FP32 residual
+  checks often failed at the old `1e-8`. The solver then reported no convergence, and for balanced
+  problems the returned vector was often inaccurate.
+
 ## 0.5.0
 
 ### FlashSinkhorn 2

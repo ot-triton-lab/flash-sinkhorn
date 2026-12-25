@@ -48,9 +48,9 @@ The input tensors must be CUDA tensors and require PyTorch and Triton.
 ## Inverse HVP
 
 For `inverse_hvp_x_sqeuclid_from_potentials`, check `info.cg_converged` before using
-the vector. With the default inner tolerances it can stop without converging and
-return an inaccurate vector. Try `inner_rtol=1e-6`, `inner_atol=1e-6` and
-`preconditioner="auto"`. Test results and a usage example are in the
+the vector. In versions 0.4.2 and 0.5.0, the default inner tolerances can make it stop
+without converging and return an inaccurate vector. There, pass `inner_rtol=1e-6`,
+`inner_atol=1e-6` and `preconditioner="auto"`. Test results and a usage example are in the
 [0.5.0 release notes](https://github.com/ot-triton-lab/flash-sinkhorn/releases/tag/v0.5.0).
 
 ## Links
