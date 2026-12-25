@@ -753,10 +753,10 @@ def inverse_hvp_x_sqeuclid_from_potentials(
     outer_rtol: float = 1e-6,
     outer_atol: float = 1e-6,
     max_inner_iter: int = 100,
-    inner_rtol: float = 1e-8,
-    inner_atol: float = 1e-8,
+    inner_rtol: Optional[float] = None,
+    inner_atol: Optional[float] = None,
     cg_stabilise_every: int = 0,
-    preconditioner: str = "none",
+    preconditioner: str = "auto",
     precond_terms: int = 3,
     use_preconditioner: bool = True,
     allow_tf32: bool = False,
@@ -802,10 +802,16 @@ def inverse_hvp_x_sqeuclid_from_potentials(
         Absolute tolerance for outer CG
     max_inner_iter : int
         Maximum CG iterations for HVP's internal Schur complement solve
-    inner_rtol : float
-        Relative tolerance for inner CG
-    inner_atol : float
-        Absolute tolerance for inner CG
+    inner_rtol : float, optional
+        Relative tolerance for inner CG. Default 1e-6, or 1e-8 for "topk", which
+        solves in FP64. FP32 residual checks often fail at 1e-8. With "auto", eligible
+        balanced problems then retry in FP64. If an inner solve still fails, the
+        result is unconfirmed and may be inaccurate.
+    inner_atol : float, optional
+        Absolute tolerance for inner CG, applied to a normalized right-hand side.
+        Same defaults as inner_rtol.
+    preconditioner : str
+        Preconditioner of the inner solves, as in hvp_x_sqeuclid_from_potentials
 
     Returns
     -------
@@ -837,6 +843,9 @@ def inverse_hvp_x_sqeuclid_from_potentials(
         shared = FP64Plan(x.detach(), y.detach(), f_hat.detach(), g_hat.detach(), eps=eps, cost_scale=cost_scale)
     elif shift_mode == "mass":
         raise ValueError('shift_mode="mass" requires preconditioner="topk" and use_preconditioner=True.')
+    inner_tol = 1e-6 if shared is None else 1e-8  # Top-k solves in FP64
+    inner_rtol = inner_tol if inner_rtol is None else inner_rtol
+    inner_atol = inner_tol if inner_atol is None else inner_atol
 
     def hvp_matvec(v_flat: torch.Tensor) -> torch.Tensor:
         """Compute H @ v using our HVP function."""
