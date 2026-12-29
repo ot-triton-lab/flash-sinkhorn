@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `sinkhorn_newton` now accepts a verified solution within `tol` without comparing it
+  with `g_init` when all weights are positive. Pass `compare_warm_start=True` to retain
+  the previous preference for the smaller marginal error. Verification of the returned
+  potentials, failed refinement and zero-weight handling are unchanged.
 - The default `hvp_preconditioner="auto"` now solves in FP64 with a stored plan and Jacobi scaling, if
   the plan fits in half of the free GPU memory (0.75 GiB for 10,000 points per side). This applies to
   balanced streaming solves with positive damping and more than 32 iterations in the budget.

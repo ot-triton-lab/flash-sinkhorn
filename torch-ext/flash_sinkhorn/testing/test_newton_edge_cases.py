@@ -370,6 +370,49 @@ def test_final_check_veto_with_no_budget():
     assert not i.converged and i.reason == "final check" and i.marginal_l1 > 1.25e-9
 
 
+@pytest.mark.parametrize("tol,compare,keep_start,converged", [
+    (2.5e-8, False, False, True),  # Both pass. Accept the new solution.
+    (2.5e-8, True, True, True),    # Both pass. Prefer the smaller error.
+    (1.5e-8, False, True, True),   # Only the start passes.
+    (0.5e-8, False, True, False),  # Neither passes. Return the better start.
+])
+def test_warm_start_selection(monkeypatch, tol, compare, keep_start, converged):
+    x, y, a, b = cloud(0), cloud(0, 0), vec(1), vec(0.5, 0.5)
+    start = vec(-1e-8, 1e-8)
+    init = mod._Point.__init__
+
+    def biased_columns(self, *args):
+        # Model a fixed rounding error in the working log masses. One sweep
+        # cancels it there, but increases the actual L1 error from 1e-8 to 2e-8.
+        init(self, *args)
+        self.log_c += vec(-2e-8, 2e-8)
+        self.c = self.log_c.exp()
+        self.r = b - self.c
+        self.error = float(self.r.abs().sum())
+
+    monkeypatch.setattr(mod._Point, "__init__", biased_columns)
+    f, g, info = solve(x, y, a, b, g_init=start, eps=1., tol=tol, sweeps=1, max_steps=0,
+                       compare_warm_start=compare)
+    assert torch.equal(g, start) == keep_start
+    actual = max(marginals(x, y, a, b, f, g, 1.))
+    assert actual == pytest.approx(1e-8 if keep_start else 2e-8, abs=1e-15)
+    assert info.marginal_l1 == pytest.approx(actual, abs=1e-15)
+    assert info.converged == converged == (actual <= tol)
+    assert info.reason == ("" if converged else "final check")
+
+
+def test_extension_failure_retains_better_warm_start():
+    # The active solve can meet tol even though the c-transform overflows
+    # at a distant zero-mass source. Preserve the exact active start on failure.
+    x, y, a = cloud(0, 1e200), cloud(0, 1), vec(1, 0)
+    start = vec(65536., 65537.)
+    f, g, info = solve(x, y, a=a, eps=3e-5, tol=2e-7, g_init=start, sweeps=0, max_steps=1)
+    assert info.steps == 1
+    assert not info.converged and info.reason == "final check"
+    assert not torch.isfinite(f[1])
+    assert torch.equal(g, start) and info.marginal_l1 == 0.
+
+
 def test_defaults_and_last_trial(monkeypatch):
     import inspect
 

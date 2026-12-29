@@ -470,6 +470,14 @@ the estimated error is large relative to `tol`. Subtraction, squaring and scalin
 In Top-k HVPs and implicit gradients, the reported residual measures the assembled Schur system.
 Cancellation while forming its right-hand side can limit accuracy even at ordinary CG tolerances.
 
+With `g_init` and positive weights, the solver accepts a verified result within `tol` by
+default. Rounding can make even an exact start appear to need refinement, so the result
+can have a larger marginal error than the start while still meeting `tol`.
+Set `compare_warm_start=True` to prefer the starting potentials if their marginal error
+is smaller, as in v0.5.0. This can require additional passes over all pairs. Both settings preserve
+the fallback on failure and the previous comparison for inputs with zero weights,
+where the c-transform can still fail after the active solve passes.
+
 On failure, `info.reason` reports `nonfinite starting point`, `step limit`,
 `no acceptable step` or `final check`. Rejected trials leave the current iterate unchanged.
 The solver stores up to two active FP64 plans if they fit in half the available CUDA memory.

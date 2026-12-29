@@ -66,6 +66,27 @@ def test_warm_start_translation_and_gauge():
     torch.testing.assert_close((f2[:, None] + g2), (f[:, None] + g), rtol=0., atol=1e-6)
 
 
+@pytest.mark.parametrize("device", devices)
+@pytest.mark.parametrize("d", [2, 3])
+def test_verified_warm_start_only_checks_result(monkeypatch, device, d):
+    # Exercise both compensated and ordinary verification.
+    x, y, a, b = problem(d=d, device=device)
+    original, calls = module._all_pairs_l1, []
+
+    def check(*args, **kwargs):
+        assert args[8] == (d == 2)
+        calls.append(args[5].clone())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, "_all_pairs_l1", check)
+    monkeypatch.setattr(module, "_improves", lambda *args: pytest.fail("unexpected warm-start comparison"))
+    f, g, info = sinkhorn_newton(x, y, a, b, eps=.2, g_init=torch.zeros_like(b), tol=1e-9)
+    assert info.converged and info.steps > 0
+    assert len(calls) == 1 and torch.equal(calls[0], g)
+    P = dense_plan(x, y, a, b, f, g, .2, 1.)
+    assert max((P.sum(1) - a).abs().sum(), (P.sum(0) - b).abs().sum()) <= 1e-9
+
+
 def test_zero_weights_get_finite_potentials():
     x, y, a, b = problem()
     f, g, _ = sinkhorn_newton(x, y, a, b, eps=.2, tol=1e-12)
@@ -136,7 +157,7 @@ def test_full_step_can_be_halved(monkeypatch):
 def test_invalid_inputs():
     x, y, a, b = problem()
     for bad in (dict(eps=0.), dict(eps=.2, tol=0.), dict(eps=.2, preconditioner="none"), dict(eps=.2, topk=0),
-                dict(eps=.2, g_init=a)):
+                dict(eps=.2, g_init=a), dict(eps=.2, compare_warm_start="false")):
         with pytest.raises(ValueError):
             sinkhorn_newton(x, y, a, b, **bad)
     with pytest.raises(ValueError):
