@@ -16,7 +16,7 @@ def _distance_rows(
     pid = tl.program_id(0)
     i = (pid // tiles).to(tl.int64)
     j = (pid % tiles).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    t = tl.arange(0, WIDTH)
+    t = tl.arange(0, WIDTH).to(tl.int64)
     x = tl.load(X + i * X_ROW + t * X_DIM, mask=t < d, other=0.)
     y = tl.load(Y + j[:, None] * Y_ROW + t[None, :] * Y_DIM,
                 mask=(j[:, None] < m) & (t[None, :] < d), other=0.)
@@ -26,6 +26,7 @@ def _distance_rows(
     if COMPENSATE:
         # Same FastTwoSum split as _sum_squares. Keep the rounded square
         # separate from the addition to the offset.
+        # Keep the same max(FP64) / 4 overflow guard as the torch path.
         offset = tl.where(total < 4.4942328371557893e307, 2. * total, 0.)
         high = (squares + offset[:, None]) - offset[:, None]
         low = squares - high
@@ -35,10 +36,14 @@ def _distance_rows(
 
 def distance_rows(x, y, scale, compensate):
     """Sum squares of scaled coordinate differences, optionally compensated."""
+    width = triton.next_power_of_2(x.shape[1])
+    block = min(32, 4096 // width)
+    # A narrow target would otherwise waste most lanes on masked columns.
+    transpose = len(y) < block and len(x) > len(y)
+    if transpose:
+        x, y = y, x
     n, d = x.shape
     m = y.shape[0]
-    width = triton.next_power_of_2(d)
-    block = min(32, 4096 // width)
     out = x.new_empty((n, m))
     with torch.cuda.device(x.device):
         tiles = triton.cdiv(m, block)
@@ -46,4 +51,4 @@ def distance_rows(x, y, scale, compensate):
             x, y, scale, out, m, d, tiles, *x.stride(), *y.stride(), BLOCK=block,
             WIDTH=width, COMPENSATE=compensate, enable_fp_fusion=False,
         )
-    return out
+    return out.T if transpose else out

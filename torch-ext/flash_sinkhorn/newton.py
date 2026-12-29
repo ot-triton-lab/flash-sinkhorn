@@ -166,17 +166,17 @@ def _cost_tiles(x, y, cost_scale, compensate=True):
     scale, factor = _split_scale(cost_scale)
     if scale < 1.:
         x, y, scale = x * scale, y * scale, 1.
-    # For large CUDA checks, keep the feature reduction in registers.
-    # Bound the subsequent FP64 pairwise workspaces independently of d.
+    # Avoid JIT compilation when the original calculation fits in one
+    # tile. The compensated torch reduction needs a second feature tensor.
+    capacity = FP64Plan._TILE_ENTRIES
+    pairs = max(1, min(capacity, (1 if compensate else 2) * capacity // x.shape[1]))
     fused = (x.is_cuda and x.dtype == y.dtype == torch.float64
-             and 3 <= x.shape[1] <= 1024 and len(x) * len(y) >= 65536)
+             and 3 <= x.shape[1] <= 1024 and len(x) * len(y) > pairs)
     if fused:
         from .kernels._newton_cost import distance_rows
         scale_tensor = x.new_tensor(scale)
-        pairs = min(FP64Plan._TILE_ENTRIES, 1 << 20)
-    else:
-        # The compensated reduction uses a second feature tensor.
-        pairs = max(1, min(FP64Plan._TILE_ENTRIES, (1 if compensate else 2) * FP64Plan._TILE_ENTRIES // x.shape[1]))
+        # Bound the subsequent FP64 pairwise workspaces independently of d.
+        pairs = min(capacity, 1 << 20)
     cols = min(len(y), pairs)
     rows = pairs // cols
     for start in range(0, len(x), rows):

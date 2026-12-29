@@ -20,7 +20,8 @@ def clouds(n, m, d):
 
 @pytest.mark.parametrize("d,scale", [(3, 0.125), (17, 1.), (63, 8.), (512, 0.5), (1024, 3.25)])
 @pytest.mark.parametrize("compensate", [True, False])
-def test_cuda_cost_tiles(d, scale, compensate):
+def test_cuda_cost_tiles(d, scale, compensate, monkeypatch):
+    monkeypatch.setattr(module.FP64Plan, "_TILE_ENTRIES", 65536)
     x, y = clouds(257, 259, d)
     cost = x.new_full((len(x), len(y)), math.nan)
     for i, j, block in module._cost_tiles(x, y, scale, compensate):
@@ -28,8 +29,9 @@ def test_cuda_cost_tiles(d, scale, compensate):
     for start in range(0, len(x), 16):
         i = slice(start, start + 16)
         delta = x[i, None] - y[None, :]
-        ref = module._sum_squares(delta) if compensate else delta.square().sum(-1)
-        torch.testing.assert_close(cost[i], ref * scale, rtol=2e-15, atol=0.)
+        ref = module._sum_squares(delta)
+        rtol = 2e-15 if compensate else (d + 4) * torch.finfo(x.dtype).eps / 2
+        torch.testing.assert_close(cost[i], ref * scale, rtol=rtol, atol=0.)
 
 
 def test_cuda_cost_common_offset_and_small_terms():
@@ -75,17 +77,40 @@ def test_cuda_wide_tile():
         torch.testing.assert_close(cost, torch.full_like(cost, 1024.), rtol=0., atol=0.)
 
 
-def test_cuda_prescales_before_squaring():
+def test_cuda_prescales_before_squaring(monkeypatch):
+    monkeypatch.setattr(module.FP64Plan, "_TILE_ENTRIES", 65536)
     x = torch.zeros((257, 5), dtype=torch.float64, device="cuda")
     y = torch.full_like(x, 2.**520)
     for _, _, cost in module._cost_tiles(x, y, 2.**-1040):
         torch.testing.assert_close(cost, torch.full_like(cost, 5.), rtol=0., atol=0.)
 
 
-def test_cuda_large_finite_distance():
+def test_cuda_large_finite_distance(monkeypatch):
+    monkeypatch.setattr(module.FP64Plan, "_TILE_ENTRIES", 65536)
     # The squared distance is representable but twice its value overflows.
     x = torch.zeros((257, 5), dtype=torch.float64, device="cuda")
     y = x.clone()
     y[:, :2] = 2.**511
     for _, _, cost in module._cost_tiles(x, y, 1.):
         torch.testing.assert_close(cost, torch.full_like(cost, 2.**1023), rtol=0., atol=0.)
+
+
+def test_cuda_narrow_target(monkeypatch):
+    monkeypatch.setattr(module.FP64Plan, "_TILE_ENTRIES", 8192)
+    x, y = clouds(8193, 1, 13)
+    for i, j, cost in module._cost_tiles(x, y, 1.):
+        reference = module._sum_squares(x[i, None] - y[None, j])
+        torch.testing.assert_close(cost, reference, rtol=2e-15, atol=0.)
+
+
+def test_cuda_single_tile_avoids_jit(monkeypatch):
+    from flash_sinkhorn.kernels import _newton_cost
+
+    def unexpected_call(*args):
+        pytest.fail("a single native tile should not launch the fused kernel")
+
+    monkeypatch.setattr(_newton_cost, "distance_rows", unexpected_call)
+    x, y = clouds(256, 256, 3)
+    [(i, j, cost)] = module._cost_tiles(x, y, 1.)
+    expected = module._sum_squares(x[i, None] - y[None, j])
+    torch.testing.assert_close(cost, expected, rtol=0., atol=0.)
