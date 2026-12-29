@@ -227,6 +227,7 @@ def sinkhorn_newton(
     max_steps: int = 60,
     preconditioner: str = "topk",
     topk: int = 40,
+    compare_warm_start: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, NewtonInfo]:
     """Refine balanced OT potentials to a small marginal error with Newton steps.
 
@@ -248,6 +249,11 @@ def sinkhorn_newton(
         "topk" or "jacobi" for the inner conjugate gradients.
     topk : int
         Entries kept per plan row by "topk".
+    compare_warm_start : bool
+        By default a verified solution meeting tol is accepted without
+        comparing it to g_init. Set True to prefer the starting potentials
+        if their marginal error is smaller, even on success. On failure
+        both modes keep the better result. Ignored without g_init.
 
     Notes
     -----
@@ -260,6 +266,8 @@ def sinkhorn_newton(
         raise ValueError("Expected nonempty clouds with a common feature dimension.")
     if any(isinstance(v, bool) or not isinstance(v, Integral) for v in (sweeps, max_steps, topk)):
         raise ValueError("sweeps, max_steps and topk must be integers.")
+    if not isinstance(compare_warm_start, bool):
+        raise ValueError("compare_warm_start must be a bool.")
     if preconditioner not in ("topk", "jacobi") or topk < 1:
         raise ValueError("Use topk or jacobi with a positive topk.")
     if not all(math.isfinite(v) and v > 0 for v in (eps, cost_scale, tol)) or sweeps < 0 or max_steps < 0:
@@ -351,11 +359,14 @@ def sinkhorn_newton(
 
     error = check(point.f, point.g) if verified is None else verified
     active_f, active_g = point.f, point.g
-    # Compare the input and output on the original clouds only at exit.
-    if warm is not None and active_g is not warm[1] and error == 0. and not compensate:
+    changed = warm is not None and active_g is not warm[1]
+    if changed and error == 0. and not compensate:
         error = check(active_f, active_g, force=True)
-    # Skip the extra pass when the dual gain already rules out a better start.
-    if warm is not None and active_g is not warm[1] and error != 0. and (compensate or not _improves(
+    # The candidate has already been checked on the original coordinates.
+    # Only failures and explicit requests need the warm-start comparison.
+    verified_success = not reason and error <= tol
+    compare = changed and (compare_warm_start or not verified_success)
+    if compare and error != 0. and (compensate or not _improves(
             wa, wb, warm, (active_f, active_g), error + (1 + error) * uncertainty, eps)):
         start_error = check(*warm)
         if (not compensate and math.isfinite(start_error + error)

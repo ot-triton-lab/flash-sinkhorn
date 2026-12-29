@@ -370,6 +370,34 @@ def test_final_check_veto_with_no_budget():
     assert not i.converged and i.reason == "final check" and i.marginal_l1 > 1.25e-9
 
 
+def test_optional_warm_start_comparison():
+    # Rounding in the row normalization makes the initial potentials
+    # slightly more accurate on the original coordinates. Both pass.
+    x, y, a, b = cloud(0), cloud(0, 1), vec(1), vec(87, 13)
+    kw = dict(eps=1e-7, g_init=vec(0, 1), sweeps=1, max_steps=0, tol=3.8e-10)
+    f, g, result = solve(x, y, a, b, **kw)
+    f0, g0, best = solve(x, y, a, b, **kw, compare_warm_start=True)
+    assert result.converged and best.converged
+    assert torch.equal(g0, kw["g_init"]) and not torch.equal(g, g0)
+    for u, v, info in [(f, g, result), (f0, g0, best)]:
+        actual = max(marginals(x, y, a, b, u, v, kw["eps"]))
+        assert info.marginal_l1 == pytest.approx(actual, abs=1e-15)
+    assert best.marginal_l1 < result.marginal_l1 <= kw["tol"]
+
+
+@pytest.mark.parametrize("tol,converged", [(3e-10, True), (1e-10, False)])
+def test_failed_verification_preserves_better_warm_start(tol, converged):
+    # Same sweep, but the new candidate now fails the original-coordinate check.
+    x, y, a, b = cloud(0), cloud(0, 1), vec(1), vec(87, 13)
+    start = vec(0, 1)
+    f, g, info = solve(x, y, a, b, g_init=start, eps=1e-7, tol=tol, sweeps=1, max_steps=0)
+    assert torch.equal(g, start)
+    actual = max(marginals(x, y, a, b, f, g, 1e-7))
+    assert info.marginal_l1 == pytest.approx(actual, abs=1e-15)
+    assert info.converged == converged == (actual <= tol)
+    assert info.reason == ("" if converged else "final check")
+
+
 def test_defaults_and_last_trial(monkeypatch):
     import inspect
 
