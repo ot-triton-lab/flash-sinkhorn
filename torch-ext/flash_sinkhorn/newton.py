@@ -212,6 +212,43 @@ def _c_transform(x, y, w, h, eps, cost_scale):
     return -value
 
 
+def _prepare_balanced(x, y, a, b, g_init):
+    """Normalize balanced weights and select their positive supports."""
+    if x.ndim != 2 or y.ndim != 2 or x.shape[1] != y.shape[1] or min(*x.shape, len(y)) == 0:
+        raise ValueError("Expected nonempty clouds with a common feature dimension.")
+    n, m = len(x), len(y)
+    a = x.new_ones(n) if a is None else a
+    b = x.new_ones(m) if b is None else b
+    if a.shape != (n,) or b.shape != (m,) or (g_init is not None and g_init.shape != (m,)):
+        raise ValueError("Expected one weight and one potential per point.")
+    X, Y, a, b = (t.detach().double() for t in (x, y, a, b))
+    a, b = _normalize(a), _normalize(b)
+    keep_x, keep_y = a > 0, b > 0
+    return X, Y, a, b, keep_x, keep_y
+
+
+def _scaled_geometry(xa, ya, wa, wb, cost_scale):
+    """Center the active coordinates, keeping the originals for verification."""
+    scale, factor = _split_scale(cost_scale)
+    xs, ys = (xa * scale, ya * scale) if scale < 1. else (xa, ya)
+    center = .5 * (wa @ xs) + .5 * (wb @ ys)
+    xs, ys = xs - center, ys - center
+    if scale > 1.:
+        xs, ys = xs * scale, ys * scale
+    return xs, ys, factor
+
+
+def _extend_potentials(X, Y, a, b, keep_x, keep_y, active_f, active_g, eps, cost_scale):
+    # Zero-weight points receive the c-transform of the active potentials.
+    f, g = torch.empty_like(a), torch.empty_like(b)
+    f[keep_x], g[keep_y] = active_f, active_g
+    if len(active_f) < len(X):
+        f[~keep_x] = _c_transform(X[~keep_x], Y[keep_y], b[keep_y], active_g, eps, cost_scale)
+    if len(active_g) < len(Y):
+        g[~keep_y] = _c_transform(Y[~keep_y], X[keep_x], a[keep_x], active_f, eps, cost_scale)
+    return f, g
+
+
 @torch.no_grad()
 def sinkhorn_newton(
     x: torch.Tensor,
@@ -256,30 +293,15 @@ def sinkhorn_newton(
     stores up to two ``n x m`` FP64 plans when they take at most half of the free GPU
     memory and otherwise re-evaluates the plan in every inner iteration.
     """
-    if x.ndim != 2 or y.ndim != 2 or x.shape[1] != y.shape[1] or min(*x.shape, len(y)) == 0:
-        raise ValueError("Expected nonempty clouds with a common feature dimension.")
     if any(isinstance(v, bool) or not isinstance(v, Integral) for v in (sweeps, max_steps, topk)):
         raise ValueError("sweeps, max_steps and topk must be integers.")
     if preconditioner not in ("topk", "jacobi") or topk < 1:
         raise ValueError("Use topk or jacobi with a positive topk.")
     if not all(math.isfinite(v) and v > 0 for v in (eps, cost_scale, tol)) or sweeps < 0 or max_steps < 0:
         raise ValueError("eps, cost_scale and tol must be positive, sweeps and max_steps nonnegative.")
-    n, m = len(x), len(y)
-    a = x.new_ones(n) if a is None else a
-    b = x.new_ones(m) if b is None else b
-    if a.shape != (n,) or b.shape != (m,) or (g_init is not None and g_init.shape != (m,)):
-        raise ValueError("Expected one weight and one potential per point.")
-    X, Y, a, b = (t.detach().double() for t in (x, y, a, b))
-    a, b = _normalize(a), _normalize(b)
-    keep_x, keep_y = a > 0, b > 0
+    X, Y, a, b, keep_x, keep_y = _prepare_balanced(x, y, a, b, g_init)
     xa, ya, wa, wb = X[keep_x], Y[keep_y], a[keep_x], b[keep_y]
-    # Use the original coordinates for verification and zero-mass extensions.
-    scale, factor = _split_scale(cost_scale)
-    xs, ys = (xa * scale, ya * scale) if scale < 1. else (xa, ya)
-    center = .5 * (wa @ xs) + .5 * (wb @ ys)
-    xs, ys = xs - center, ys - center
-    if scale > 1.:
-        xs, ys = xs * scale, ys * scale
+    xs, ys, factor = _scaled_geometry(xa, ya, wa, wb, cost_scale)
     store = fits_in_memory(x.device, len(xs) * len(ys), copies=2)
 
     def at(g):
@@ -368,13 +390,7 @@ def sinkhorn_newton(
             if error <= tol:
                 reason = ""
 
-    # Zero-weight points receive the c-transform of the active potentials.
-    f, g = torch.empty_like(a), torch.empty_like(b)
-    f[keep_x], g[keep_y] = active_f, active_g
-    if len(wa) < n:
-        f[~keep_x] = _c_transform(X[~keep_x], ya, wb, active_g, eps, cost_scale)
-    if len(wb) < m:
-        g[~keep_y] = _c_transform(Y[~keep_y], xa, wa, active_f, eps, cost_scale)
+    f, g = _extend_potentials(X, Y, a, b, keep_x, keep_y, active_f, active_g, eps, cost_scale)
     finite = bool(torch.isfinite(f).all() & torch.isfinite(g).all())
     if not reason and not (finite and error <= tol):
         reason = "final check"

@@ -22,6 +22,7 @@ from .implicit_grad import (
     implicit_grad_x_from_potentials,
 )
 from .newton import NewtonInfo, sinkhorn_newton
+from .accelerated import AccSinkhornInfo, sinkhorn_accelerated
 from .c_transform import c_transform_fwd, c_transform_cost
 
 __all__ = [
@@ -36,6 +37,8 @@ __all__ = [
     "ImplicitGradInfo",
     "implicit_grad_x",
     "implicit_grad_x_from_potentials",
+    "AccSinkhornInfo",
+    "sinkhorn_accelerated",
     "NewtonInfo",
     "sinkhorn_newton",
     "c_transform_fwd",
