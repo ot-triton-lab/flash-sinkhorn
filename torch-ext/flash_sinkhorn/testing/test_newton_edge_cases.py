@@ -407,6 +407,7 @@ def test_extension_failure_retains_better_warm_start():
     x, y, a = cloud(0, 1e200), cloud(0, 1), vec(1, 0)
     start = vec(65536., 65537.)
     f, g, info = solve(x, y, a=a, eps=3e-5, tol=2e-7, g_init=start, sweeps=0, max_steps=1)
+    assert info.steps == 1
     assert not info.converged and info.reason == "final check"
     assert not torch.isfinite(f[1])
     assert torch.equal(g, start) and info.marginal_l1 == 0.

@@ -364,7 +364,8 @@ def sinkhorn_newton(
         error = check(active_f, active_g, force=True)
     # A c-transform at an inactive point can still overflow after the active
     # solve passes. Preserve the fallback there without extending both plans.
-    verified_success = not reason and error <= tol and len(wa) == n and len(wb) == m
+    full_support = len(wa) == len(a) and len(wb) == len(b)
+    verified_success = not reason and error <= tol and full_support
     compare = changed and (compare_warm_start or not verified_success)
     if compare and error != 0. and (compensate or not _improves(
             wa, wb, warm, (active_f, active_g), error + (1 + error) * uncertainty, eps)):
