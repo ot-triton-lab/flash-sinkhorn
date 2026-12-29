@@ -18,6 +18,8 @@ introduces the multiscale, block-sparse solver.
 
 Dense backends support balanced and relaxed-marginal OT, gradients, supported Hessian-vector products,
 and transport-plan application. A streaming c-transform supports semi-dual objectives.
+The standalone [Acc-Sinkhorn solver](API.md#acc-sinkhorn) returns balanced potentials
+that can initialize Newton refinement.
 
 **v0.5.0** speeds up many FS2 solves with alternating updates, tightens the acceptance check, and adds a
 Top-k preconditioner for Hessian-vector products and Newton refinement of potentials at small blur.

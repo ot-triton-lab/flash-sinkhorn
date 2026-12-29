@@ -440,6 +440,48 @@ loses digits in the pairwise costs, also in FP64, and `cg_converged` does not de
 - `cg_iters` counts all iterations within the original budget. `cg_fp64_iters`
   counts those that `"auto"` spent in FP64. Residuals describe the final solve.
 
+### Acc-Sinkhorn
+
+The standalone function uses the balanced Acc-Sinkhorn iteration of
+[Chen and Xu, Algorithms 3.1 and 3.2](https://arxiv.org/abs/2605.30267v5).
+It takes unbatched point clouds, optional weights and one fixed regularization.
+The two potentials use the same cost units and weight convention as
+`sinkhorn_newton`. The solve uses FP64 and returns detached tensors.
+
+```python
+from flash_sinkhorn import sinkhorn_accelerated, sinkhorn_newton
+
+eps = 0.02
+f, g, info = sinkhorn_accelerated(x, y, a, b, eps=eps, tol=5e-4, max_iters=2000)
+print(info.converged, info.marginal_l1, info.iterations, info.restarts)
+if info.converged:
+    f, g, final = sinkhorn_newton(x, y, a, b, eps=eps, g_init=g, sweeps=0, tol=1e-8)
+    print(final.converged, final.marginal_l1)
+```
+
+| Argument | Meaning |
+|---|---|
+| `eps`, `cost_scale=1.` | Regularization and multiplier on squared Euclidean distance. Use the same multiplier in both calls. |
+| `g_init=None` | Initial target potential in cost units. With no input, the paper's dimensionless column potential starts at zero. |
+| `tol=1e-6` | Requested maximum of the two marginal L1 errors, after separately normalizing the weights. |
+| `max_iters=1000` | Total number of accepted momentum steps and restarts available. A zero budget evaluates the initial state. |
+| `gamma=None` | Start at one and halve after each stage. Pass a constant in (0, 1] for fixed-parameter Acc-Sinkhorn. |
+| `cache=None` | Cache one scaled kernel if it fits within half the available CUDA memory. Use `False` for tiled reductions or `True` to request caching on CPU as well. Tiny source weights trigger the log-domain path. |
+
+A failed descent test takes a Sinkhorn step and resets momentum. Only accepted
+momentum steps advance the stage budget. The automatic schedule changes
+`gamma` at fixed `eps`. For continuation in regularization, call the function
+again with the next `eps` and the returned `g` as `g_init`.
+
+The descent test uses KL divergence. For the stopping test we use the library's
+marginal L1 convention. The same numerical tolerance on the two metrics can
+correspond to very different errors. The final check evaluates all pairs on
+the original coordinates. Inspect `info.converged` and `info.reason`. A failure
+can indicate an iteration limit, a stalled or nonfinite iterate, or a discrepancy
+between the internal estimate and the final check.
+The descent test controls the dual objective. A warm start that exhausts its
+budget can have a larger marginal error than the supplied starting point.
+
 ### Newton Refinement
 
 `sinkhorn_newton` takes over when Sinkhorn sweeps slow down at small `eps`. It works in FP64 on
