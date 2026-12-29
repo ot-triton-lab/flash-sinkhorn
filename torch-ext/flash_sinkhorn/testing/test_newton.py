@@ -68,7 +68,8 @@ def test_warm_start_translation_and_gauge():
 
 @pytest.mark.parametrize("device", devices)
 def test_verified_warm_start_only_checks_result(monkeypatch, device):
-    x, y, a, b = problem(device=device)
+    # Two features force the compensated path, which always checked the start.
+    x, y, a, b = problem(d=2, device=device)
     original, calls = module._all_pairs_l1, []
 
     def check(*args, **kwargs):

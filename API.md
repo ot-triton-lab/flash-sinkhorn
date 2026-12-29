@@ -474,8 +474,8 @@ With `g_init`, the solver accepts a verified result within `tol` by default. Rou
 make even an exact start appear to need refinement, so the result can have a larger
 marginal error than the start while still meeting `tol`. Set `compare_warm_start=True`
 to keep the previous behavior and prefer the starting potentials if their marginal error
-is smaller. This can require another pass over all pairs. If refinement fails, both
-settings retain the same fallback to a better starting point.
+is smaller. This can require additional passes over all pairs. If refinement fails,
+both settings retain the same fallback to a better starting point.
 
 On failure, `info.reason` reports `nonfinite starting point`, `step limit`,
 `no acceptable step` or `final check`. Rejected trials leave the current iterate unchanged.
