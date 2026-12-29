@@ -56,13 +56,28 @@ def check_plan(plan, a, b, *, tile_size=1024):
     return _marginals(a, b, lambda i, j: plan[i, j].double(), tile_size)
 
 
+def _squared_distance(delta):
+    """Compensate the feature reduction using a common large addend per pair."""
+    squares = delta.square_()
+    total = squares.sum(-1)
+    if squares.shape[-1] <= 2:
+        return total
+    # FastTwoSum splits each square into a coarse grid value and a
+    # residual. The grid values add exactly, so small components survive.
+    safe = total < torch.finfo(total.dtype).max / 4
+    offset = torch.where(safe, 2 * total, 0.)[..., None]
+    coarse = (squares + offset).sub_(offset)
+    fine = squares.sub_(coarse)
+    return torch.where(safe, coarse.sum(-1) + fine.sum(-1), total)
+
+
 @torch.no_grad()
 def check_potentials(x, y, a, b, f, g, *, eps, cost_scale=1., tile_size=1024):
     """Check P_ij = a_i b_j exp((f_i + g_j - C_ij)/eps) over all pairs.
 
     C_ij is cost_scale times the squared Euclidean distance. Pass original
     coordinates and cost-unit potentials, including zero-mass points.
-    The feature reduction uses direct squared differences in FP64. Nonfinite
+    The feature reduction uses compensated sums of squared differences in FP64. Nonfinite
     potentials on active atoms invalidate a call. This checks feasibility
     only and does not bound the objective or derivative error.
     """
@@ -89,16 +104,25 @@ def check_potentials(x, y, a, b, f, g, *, eps, cost_scale=1., tile_size=1024):
     def block(i, j):
         # Squaring a rounded Euclidean norm can change a verdict at small
         # eps. Apply the power of two *before* squaring to avoid underflow.
-        cost = None
+        cost = carry = None
         width = (1 << 24) // (len(x[i]) * len(y[j]))
         for first in range(0, x.shape[1], width):
             s = slice(first, first + width)
             delta = x[i, None, s] - y[None, j, s]
             if scale != 1.:
                 delta.mul_(scale)
-            part = delta.square_().sum(2)
-            cost = part if cost is None else cost.add_(part)
+            part = _squared_distance(delta)
             del delta
+            if cost is None:
+                cost = part
+            else:
+                running = cost + part
+                z = running - cost
+                rest = (cost - (running - z)) + (part - z)
+                carry = rest if carry is None else carry + rest
+                cost = running
+        if carry is not None:
+            cost.add_(carry)
         cost.mul_(factor)
         u, v = f[i, None], g[None, j]
         # Retain the smaller addend when the sum nearly cancels the cost.

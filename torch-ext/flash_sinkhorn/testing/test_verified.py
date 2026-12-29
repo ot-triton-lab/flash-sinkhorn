@@ -248,3 +248,27 @@ def test_verified_dense_conventions(backend):
     stats = bench_accuracy.time_to_accuracy(x, y, w, w, .5, 1e-4, 100, backend, verified=True)
     assert stats["max_l1"] <= 1.e-4
     assert stats["time_to_target_s"] == stats["total_s"]
+
+
+@pytest.mark.parametrize("device", devices)
+def test_small_squared_terms_change_the_verdict(device):
+    x = torch.zeros(1, 5, device=device, dtype=torch.float64)
+    y = x.new_tensor([[1., 2.**-27, 2.**-27, 2.**-27, 2.**-27]])
+    a, g = x.new_ones(1), x.new_zeros(1)
+    exact = math.fsum([1.] + [2.**-54] * 4)
+    for f in (1., exact):
+        row, col = verified.check_potentials(x, y, a, a, a*f, g, eps=1e-8)
+        assert row == pytest.approx(abs(math.expm1((f-exact) / 1e-8)), abs=2e-16)
+        assert col == row
+        assert (row <= 1e-8) == (f == exact)
+
+
+@pytest.mark.parametrize("device", devices)
+def test_feature_reduction_against_fsum(device):
+    generator = torch.Generator().manual_seed(0)
+    vals = torch.randn((13, 17, 513), generator=generator, dtype=torch.float64)
+    vals[..., 1:] *= 2.**-27
+    expected = torch.tensor([[math.fsum(v*v for v in vec) for vec in line]
+                             for line in vals.tolist()], dtype=vals.dtype)
+    actual = verified._squared_distance(vals.to(device))
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0., atol=0.)
