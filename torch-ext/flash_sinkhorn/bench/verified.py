@@ -23,9 +23,11 @@ def _targets(a, b):
     return a, b
 
 
-def _marginals(a, b, block, tile_size):
+def _marginals(a, b, block, tile_size, *, features=1):
     if not isinstance(tile_size, int) or isinstance(tile_size, bool) or tile_size <= 0:
         raise ValueError("tile_size must be a positive integer.")
+    # Cap a feature tile at 2^24 doubles, independent of the number of pairs.
+    tile_size = min(tile_size, max(1, math.isqrt((1 << 24) // features)))
     rows, cols = torch.zeros_like(a), torch.zeros_like(b)
     valid = torch.ones((), dtype=torch.bool, device=a.device)
     for start in range(0, a.numel(), tile_size):
@@ -60,8 +62,9 @@ def check_potentials(x, y, a, b, f, g, *, eps, cost_scale=1., tile_size=1024):
 
     C_ij is cost_scale times the squared Euclidean distance. Pass original
     coordinates and cost-unit potentials, including zero-mass points.
-    Direct differences avoid the norm/dot expansion. This is an independent
-    check of feasibility, not a bound on objective or derivative error.
+    The feature reduction uses direct squared differences in FP64. Nonfinite
+    potentials on active atoms invalidate a call. This checks feasibility
+    only and does not bound the objective or derivative error.
     """
     if not (math.isfinite(eps) and eps > 0 and math.isfinite(cost_scale) and cost_scale > 0):
         raise ValueError("Expected finite positive eps and cost_scale.")
@@ -74,6 +77,9 @@ def check_potentials(x, y, a, b, f, g, *, eps, cost_scale=1., tile_size=1024):
     # Keep zero-mass atoms in the audit. Their duals can be -inf.
     f = f.masked_fill(a == 0., 0.)
     g = g.masked_fill(b == 0., 0.)
+    if not bool(torch.isfinite(f).all() & torch.isfinite(g).all()
+                & torch.isfinite(x).all() & torch.isfinite(y).all()):
+        return math.inf, math.inf
     la, lb = a.log(), b.log()
     scale = math.ldexp(1., (math.frexp(cost_scale)[1] - 1) // 2)
     factor = cost_scale / scale / scale
@@ -81,8 +87,19 @@ def check_potentials(x, y, a, b, f, g, *, eps, cost_scale=1., tile_size=1024):
         x, y, scale = x * scale, y * scale, 1.
 
     def block(i, j):
-        cost = torch.cdist(x[i], y[j], compute_mode="donot_use_mm_for_euclid_dist")
-        cost.mul_(scale).square_().mul_(factor)
+        # Squaring a rounded Euclidean norm can change a verdict at small
+        # eps. Apply the power of two *before* squaring to avoid underflow.
+        cost = None
+        width = (1 << 24) // (len(x[i]) * len(y[j]))
+        for first in range(0, x.shape[1], width):
+            s = slice(first, first + width)
+            delta = x[i, None, s] - y[None, j, s]
+            if scale != 1.:
+                delta.mul_(scale)
+            part = delta.square_().sum(2)
+            cost = part if cost is None else cost.add_(part)
+            del delta
+        cost.mul_(factor)
         u, v = f[i, None], g[None, j]
         # Retain the smaller addend when the sum nearly cancels the cost.
         high = u + v
@@ -91,7 +108,7 @@ def check_potentials(x, y, a, b, f, g, *, eps, cost_scale=1., tile_size=1024):
         logp = (high - cost).add_(low).div_(eps).add_(la[i, None]).add_(lb[None, j])
         return logp.exp_()
 
-    return _marginals(a, b, block, tile_size)
+    return _marginals(a, b, block, tile_size, features=x.shape[1])
 
 
 def time_verified(solve, check, *, device, tol, converged=None):

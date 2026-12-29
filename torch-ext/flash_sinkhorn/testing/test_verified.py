@@ -171,7 +171,8 @@ def test_plan_shape_and_weight_checks():
 
 
 @pytest.mark.parametrize("backend", ["symmetric", "alternating"])
-def test_verified_benchmark_uses_returned_potentials(monkeypatch, backend):
+@pytest.mark.parametrize("limit", [2, 5])
+def test_verified_benchmark_uses_returned_potentials(monkeypatch, backend, limit):
     from flash_sinkhorn.bench import bench_accuracy
 
     calls = []
@@ -184,9 +185,66 @@ def test_verified_benchmark_uses_returned_potentials(monkeypatch, backend):
     monkeypatch.setattr(bench_accuracy, "sinkhorn_flashstyle_" + backend, solve)
     x = torch.zeros((1, 3), dtype=torch.float64)
     w = torch.ones(1, dtype=torch.float64)
-    r = bench_accuracy.time_to_accuracy(x, x, w, w, 1., .15, 5, backend, verified=True)
+    r = bench_accuracy.time_to_accuracy(x, x, w, w, 1., .15, limit, backend, verified=True)
     assert len(calls) == 2 and calls[0] == calls[1]
     assert r["protocol"] == "verified_max_l1" and r["updates"] == 2
+    assert r["reached_update_limit"] is (limit == 2)
     assert r["max_l1"] == pytest.approx(.125)
     assert r["time_to_target_s"] == r["total_s"]
     assert r["elapsed_s"] == r["solve_s"]
+
+
+@pytest.mark.parametrize("device", devices)
+@pytest.mark.parametrize("offset", [0., 2.**-51])
+def test_rounded_distance_cannot_reverse_a_verdict(device, offset):
+    # sqrt(2) squared in FP64 can differ from 2 by one ulp. Dividing
+    # that error by eps=1e-8 would change the verdict in both directions.
+    x = torch.tensor([[0., 0.]], device=device, dtype=torch.float64)
+    y = torch.ones_like(x)
+    a = b = x.new_ones(1)
+    f, g = a * (2. + offset), a * 0.
+    errors = verified.check_potentials(x, y, a, b, f, g, eps=1e-8)
+    target = math.expm1(offset / 1e-8)
+    assert errors == pytest.approx((target, target), abs=2e-16)
+    assert (max(errors) <= 1e-8) == (offset == 0.)
+
+
+@pytest.mark.parametrize("device", devices)
+def test_prescale_tiny_differences_before_squaring(device):
+    x = torch.zeros(1, 1, device=device, dtype=torch.float64)
+    y = x + 2.**-550
+    a, f = x.new_ones(1), x.new_zeros(1)
+    errors = verified.check_potentials(x, y, a, a, f, f, eps=2.**-100, cost_scale=2.**1000)
+    assert errors == pytest.approx((1. - math.exp(-1.),) * 2, abs=2e-16)
+
+
+def test_rejects_nonfinite_active_potentials():
+    x = torch.ones(2, 1)
+    a, f = torch.tensor([.5, .5]), torch.tensor([-math.inf, 0.])
+    assert verified.check_potentials(x, x, a, a, f, f, eps=1.) == (math.inf, math.inf)
+
+
+def test_default_benchmark_retains_original_timing_and_sum(monkeypatch):
+    from flash_sinkhorn.bench import bench_accuracy
+
+    x = torch.ones((1, 2), dtype=torch.float64)
+    a = torch.ones(1, dtype=torch.float64)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(bench_accuracy, "sinkhorn_flashstyle_alternating",
+                        lambda *args, **kw: (a.log() + math.log(1.125), a.log(), 2))
+    r = bench_accuracy.time_to_accuracy(x, x, a, a, 1., .15, 5, "alternating")
+    assert r["protocol"] == "solve_only_sum_l1"
+    assert r["status"] == "unconverged" and r["time_to_target_s"] is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("backend", ["symmetric", "alternating"])
+def test_verified_dense_conventions(backend):
+    from flash_sinkhorn.bench import bench_accuracy
+
+    x = torch.linspace(0., 1., 32, device="cuda")[:, None]
+    y = x.flip(0)
+    w = torch.full((32,), 1./32, device="cuda")
+    stats = bench_accuracy.time_to_accuracy(x, y, w, w, .5, 1e-4, 100, backend, verified=True)
+    assert stats["max_l1"] <= 1.e-4
+    assert stats["time_to_target_s"] == stats["total_s"]

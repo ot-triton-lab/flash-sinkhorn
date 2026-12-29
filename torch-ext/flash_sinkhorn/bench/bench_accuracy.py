@@ -37,7 +37,8 @@ def time_to_accuracy(x, y, a, b, eps, tol, limit, backend, *, verified=False):
         check(run())  # warm both stages before the measured call
         (_, _, updates), stats = time_verified(run, check, device=x.device, tol=tol)
         return dict(stats, eps=float(eps), updates=updates, last_extrapolation=False,
-                    elapsed_s=stats["solve_s"], protocol="verified_max_l1")
+                    elapsed_s=stats["solve_s"], protocol="verified_max_l1",
+                    reached_update_limit=updates >= limit)
 
     run()  # warm up the same shapes
     torch.cuda.synchronize(x.device)
@@ -51,7 +52,8 @@ def time_to_accuracy(x, y, a, b, eps, tol, limit, backend, *, verified=False):
     if not math.isfinite(residual):
         stats = {k: v if math.isfinite(v) else None for k, v in stats.items()}
     return dict(stats, status=status, tol=tol, updates=updates, last_extrapolation=False,
-                elapsed_s=elapsed, time_to_target_s=elapsed if status == "ok" else None)
+                elapsed_s=elapsed, protocol="solve_only_sum_l1",
+                time_to_target_s=elapsed if status == "ok" else None)
 
 
 def transpose_profile(n, degree):

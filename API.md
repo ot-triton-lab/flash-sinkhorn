@@ -512,7 +512,7 @@ For a method that returns a dense tensor, use `lambda P: check_plan(P, a, b)` as
 check. Include initialization, cost construction and all internal checks in the solve
 callback. A checked call has one external verification, even if the solver reports
 nonconvergence. CUDA timings synchronize at each boundary. Exceptions propagate.
-A failed call keeps its observed elapsed time and has `time_to_target_s=None`.
+A completed call that fails qualification keeps its observed time and has `time_to_target_s=None`.
 For repeats, take the median of the per-call totals. Marginal accuracy alone does
 not certify objective or derivative accuracy.
 

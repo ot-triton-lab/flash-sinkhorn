@@ -163,6 +163,10 @@ solve alone and checks the sum of both marginal L1 errors after timing.
 For an end-to-end measurement, pass `--verified`. This includes one external
 FP64 check in `time_to_target_s` and requires the larger of the two errors
 to meet the tolerance. The solver's internal stopping rule is unchanged.
+The two dense routines return a step count without a native convergence flag.
+The verified benchmark records `reached_update_limit` separately. The timestamp
+is for the returned potentials after verification. It gives no information
+about when the first qualifying iterate occurred.
 See [timing through verification](API.md#timing-a-balanced-solve-through-verification)
 for the same protocol with a dense plan or Newton potentials. Run the module with
 `--csr --n 4096 --degree 64` in a fresh process to measure transpose time,
