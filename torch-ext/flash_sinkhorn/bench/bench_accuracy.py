@@ -1,6 +1,7 @@
 """Time both dense solvers to a common residual, separately from fixed-iteration runs.
 
-Run with python -m flash_sinkhorn.bench.bench_accuracy. Use --csr to measure
+Run with python -m flash_sinkhorn.bench.bench_accuracy. Use --verified to include
+one external max-L1 check in the time to target. Use --csr to measure
 the sparse transpose in isolation in a fresh process.
 """
 
@@ -15,19 +16,34 @@ from .._diagnostics import marginal_errors
 from ..multiscale.block_mask import csr_transpose
 from ..sinkhorn_solvers import sinkhorn_flashstyle_alternating, sinkhorn_flashstyle_symmetric
 from ._results import failure_status, source_revision
+from .verified import check_potentials, time_verified
 
 
 @torch.no_grad()
-def time_to_accuracy(x, y, a, b, eps, tol, limit, backend):
+def time_to_accuracy(x, y, a, b, eps, tol, limit, backend, *, verified=False):
     solve = sinkhorn_flashstyle_alternating if backend == "alternating" else sinkhorn_flashstyle_symmetric
     options = dict(eps=eps, n_iters=limit, threshold=tol, stop_mode="marginal_l1",
                    return_n_iters=True, check_every=5, allow_tf32=False)
     if backend == "symmetric":
         options.update(use_epsilon_scaling=False, last_extrapolation=False)
-    solve(x, y, a, b, **options)  # warm up the same shapes
+
+    def run():
+        return solve(x, y, a, b, **options)
+
+    if verified:
+        def check(result):
+            return check_potentials(x, y, a, b, result[0], result[1], eps=eps)
+
+        check(run())  # warm both stages before the measured call
+        (_, _, updates), stats = time_verified(run, check, device=x.device, tol=tol)
+        return dict(stats, eps=float(eps), updates=updates, last_extrapolation=False,
+                    elapsed_s=stats["solve_s"], protocol="verified_max_l1",
+                    reached_update_limit=updates >= limit)
+
+    run()  # warm up the same shapes
     torch.cuda.synchronize(x.device)
     start = time.perf_counter()
-    f, g, updates = solve(x, y, a, b, **options)
+    f, g, updates = run()
     torch.cuda.synchronize(x.device)
     elapsed = time.perf_counter() - start
     stats = marginal_errors(x, y, a, b, f, g, eps)
@@ -36,7 +52,8 @@ def time_to_accuracy(x, y, a, b, eps, tol, limit, backend):
     if not math.isfinite(residual):
         stats = {k: v if math.isfinite(v) else None for k, v in stats.items()}
     return dict(stats, status=status, tol=tol, updates=updates, last_extrapolation=False,
-                elapsed_s=elapsed, time_to_target_s=elapsed if status == "ok" else None)
+                elapsed_s=elapsed, protocol="solve_only_sum_l1",
+                time_to_target_s=elapsed if status == "ok" else None)
 
 
 def transpose_profile(n, degree):
@@ -69,7 +86,10 @@ def main():
     parser.add_argument("--eps", type=float, default=.1)
     parser.add_argument("--tol", type=float, default=.001)
     parser.add_argument("--limit", type=int, default=500)
-    parser.add_argument("--csr", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--csr", action="store_true")
+    modes.add_argument("--verified", action="store_true",
+                       help="Include the external max-L1 check in the time to target.")
     parser.add_argument("--degree", type=int, default=64)
     args = parser.parse_args()
     if not args.csr:
@@ -79,7 +99,8 @@ def main():
     for name in (["csr"] if args.csr else ["symmetric", "alternating"]):
         try:
             result = (transpose_profile(args.n, args.degree) if args.csr else
-                      time_to_accuracy(x, y, w, w, args.eps, args.tol, args.limit, name))
+                      time_to_accuracy(x, y, w, w, args.eps, args.tol, args.limit, name,
+                                       verified=args.verified))
         except Exception as exc:
             result = dict(status=failure_status(exc), error_type=type(exc).__name__, error_message=str(exc)[:400])
         print(json.dumps(dict(result, method=name, options=vars(args), git_sha=source_revision(),

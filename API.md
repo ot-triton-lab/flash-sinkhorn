@@ -483,6 +483,47 @@ On failure, `info.reason` reports `nonfinite starting point`, `step limit`,
 The solver stores up to two active FP64 plans if they fit in half the available CUDA memory.
 Otherwise it recomputes the plan in each inner iteration. Verification uses temporary tiles.
 
+### Timing a balanced solve through verification
+
+The optional functions in `flash_sinkhorn.bench.verified` check a returned dense plan or
+the plan represented by cost-unit potentials. They sum every pair in FP64 tiles.
+For target weights $a,b$, the score is the larger of the row and column L1 errors.
+The checks use the supplied weights without projecting the plan or changing its
+marginals. Pass the exact target weights used by the solver, including its normalization.
+
+```python
+import torch
+from flash_sinkhorn import sinkhorn_newton
+from flash_sinkhorn.bench.verified import check_plan, check_potentials, time_verified
+
+# x and y are unbatched point clouds on the same device.
+a = torch.full((len(x),), 1 / len(x), device=x.device, dtype=torch.float64)
+b = torch.full((len(y),), 1 / len(y), device=y.device, dtype=torch.float64)
+eps, tol = 0.1, 1e-8
+
+def solve():
+    return sinkhorn_newton(x, y, a, b, eps=eps, tol=tol)
+
+def check(result):
+    f, g, _ = result
+    return check_potentials(x, y, a / a.sum(), b / b.sum(), f, g, eps=eps)
+
+check(solve())  # warm both stages outside the measured call
+(f, g, info), stats = time_verified(
+    solve, check, device=x.device, tol=tol,
+    converged=lambda result: result[2].converged,
+)
+print(stats["status"], stats["solve_s"], stats["verify_s"], stats["total_s"])
+```
+
+For a method that returns a dense tensor, use `lambda P: check_plan(P, a, b)` as the
+check. Include initialization, cost construction and all internal checks in the solve
+callback. A checked call has one external verification, even if the solver reports
+nonconvergence. CUDA timings synchronize at each boundary. Exceptions propagate.
+A completed call that fails qualification keeps its observed time and has `time_to_target_s=None`.
+For repeats, take the median of the per-call totals. Marginal accuracy alone does
+not certify objective or derivative accuracy.
+
 ### Hessian-Vector Product (HVP)
 
 ```python
