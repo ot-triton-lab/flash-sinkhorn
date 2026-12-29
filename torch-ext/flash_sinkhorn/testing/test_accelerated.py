@@ -223,3 +223,19 @@ def test_tiled_trial_reuses_geometry(monkeypatch):
                                      gamma=.02, max_iters=14, cache=False)
     assert info.restarts > 0
     assert len(count) == 1 + info.iterations + info.restarts
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_recheck_after_borderline_failure(cache):
+    # Several successive candidates can straddle the original-coordinate
+    # tolerance. A larger budget must not skip an earlier verified solution.
+    x = torch.zeros(1, 1, dtype=D)
+    y = torch.tensor([[0.], [1.]], dtype=D)
+    b = torch.tensor([24., 76.], dtype=D)
+    kw = dict(eps=1.e-5, b=b, cache=cache, tol=1.e-11)
+    f, g, short = sinkhorn_accelerated(x, y, **kw, max_iters=27)
+    u, v, long = sinkhorn_accelerated(x, y, **kw, max_iters=40)
+    assert short.converged and long.converged
+    assert short.iterations == long.iterations
+    torch.testing.assert_close(f, u, rtol=0., atol=0.)
+    torch.testing.assert_close(g, v, rtol=0., atol=0.)

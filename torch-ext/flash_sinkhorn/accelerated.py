@@ -224,20 +224,18 @@ def sinkhorn_accelerated(
     alpha, budget = _stage(parameter)
     iterations = restarts = accepted = stages = 0
     reason = ""
-    gate = tol
     while True:
         error = float((log_c.exp() - wb).abs().sum())
         if not math.isfinite(error):
             f, g, actual = verify(current)
             reason = "nonfinite iterate"
             break
-        if error <= gate or iterations >= max_iters:
+        # Original-coordinate errors can cross the tolerance in either
+        # direction. A failed check does not disqualify the next candidate.
+        if error <= tol or iterations >= max_iters:
             f, g, actual = verify(current)
             if actual <= tol or iterations >= max_iters or error == 0.:
                 break
-            # A borderline candidate failed the original-coordinate check.
-            # Continue with a tighter internal target while budget remains.
-            gate = .5 * error
         if stages == 0:
             stages = 1
         elif gamma is None and accepted >= budget:
