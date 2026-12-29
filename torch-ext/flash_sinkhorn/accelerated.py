@@ -44,6 +44,8 @@ class _Rows:
     peak: torch.Tensor
     norm: torch.Tensor
     log_z: Optional[torch.Tensor] = None
+    log_c: Optional[torch.Tensor] = None
+    ratio: Optional[torch.Tensor] = None
 
 
 class _Kernel:
@@ -51,6 +53,7 @@ class _Kernel:
 
     def __init__(self, x, y, a, eps, cost_scale, cache):
         self.x, self.y, self.a = x, y, a
+        self.cost_scale, self.eps = cost_scale, eps
         self.scale = cost_scale / eps
         self.x2 = x.square().sum(1)
         self.y2 = y.square().sum(1)
@@ -69,27 +72,41 @@ class _Kernel:
                 if cache:
                     raise
 
-    def tiles(self, v):
-        width = max(1, FP64Plan._TILE_ENTRIES // len(self.y))
-        for start in range(0, len(self.x), width):
-            i = slice(start, start + width)
-            scores = (self.x[i] @ self.y.T).mul_(2.).sub_(self.x2[i, None]).sub_(self.y2)
-            yield i, scores.mul_(self.scale).add_(v)
+    def _scores(self, gram, x2, v):
+        gram.mul_(2.).sub_(x2[:, None]).sub_(self.y2)
+        if math.isfinite(self.scale):
+            gram.mul_(self.scale)
+        else:
+            # Keep a zero distance at zero when 1 / eps overflows.
+            gram.mul_(self.cost_scale).div_(self.eps)
+        return gram.add_(v)
 
-    def rows(self, v):
+    def rows(self, v, increment=None):
         if self.matrix is None:
+            # Each row tile supplies the normalizer, the local change in
+            # the dual and a partial column sum in one geometry pass.
             peak, norm = torch.empty_like(self.a), torch.empty_like(self.a)
-            for i, scores in self.tiles(v):
+            ratio = torch.empty_like(self.a) if increment is not None else None
+            log_c = torch.full_like(v, -torch.inf)
+            width = max(1, FP64Plan._TILE_ENTRIES // len(self.y))
+            for start in range(0, len(self.x), width):
+                i = slice(start, start + width)
+                scores = self._scores(self.x[i] @ self.y.T, self.x2[i], v)
                 peak[i] = scores.amax(1)
                 norm[i] = torch.logsumexp(scores.sub_(peak[i, None]), 1)
-            return _Rows(v, peak, norm)
+                scores.sub_(norm[i, None])
+                if increment is not None:
+                    ratio[i] = scores.exp().mv(increment)
+                scores.add_(self.log_a[i, None])
+                log_c = torch.logaddexp(log_c, torch.logsumexp(scores, 0))
+            return _Rows(v, peak, norm, log_c=log_c, ratio=ratio)
 
         # At a new reference, shift both axes so that each row and column
         # has an entry equal to one, including otherwise empty columns.
         if self.reference is None or float((v - self.reference).abs().amax()) > 64.:
             K = self.matrix
             torch.mm(self.x, self.y.T, out=K)
-            K.mul_(2.).sub_(self.x2[:, None]).sub_(self.y2).mul_(self.scale).add_(v)
+            self._scores(K, self.x2, v)
             self.peak = K.amax(1)
             K.sub_(self.peak[:, None])
             self.bias = K.amax(0)
@@ -99,29 +116,27 @@ class _Kernel:
         return _Rows(v, self.peak, self.matrix.mv(log_z.exp()).log(), log_z)
 
     def columns(self, point):
-        if self.matrix is not None:
-            return point.log_z + self.matrix.T.mv(self.a / point.norm.exp()).log()
-        log_c = torch.full_like(point.v, -torch.inf)
-        for i, scores in self.tiles(point.v):
-            scores.sub_(point.peak[i, None]).sub_(point.norm[i, None]).add_(self.log_a[i, None])
-            log_c = torch.logaddexp(log_c, torch.logsumexp(scores, 0))
-        return log_c
+        if point.log_c is not None:
+            return point.log_c
+        return point.log_z + self.matrix.T.mv(self.a / point.norm.exp()).log()
 
-    def log_ratio(self, current, trial):
-        """Compute log Z(trial) - log Z(current) for the descent test."""
-        diff = trial.v - current.v
-        if float(diff.abs().amax()) > .5:
-            return (trial.peak - current.peak) + (trial.norm - current.norm)
-        # Tiny reductions in the dual can disappear when subtracting two
-        # log normalizers. Z(current)/Z(trial) is a row expectation at trial.
-        change = (-diff).expm1()
-        if self.matrix is not None:
-            delta = self.matrix.mv(trial.log_z.exp() * change) / trial.norm.exp()
+    def trial(self, current, v, b):
+        # Let h be the potential increment and s = b.T @ h. The dual gain
+        # equals the a-weighted mean of s - log(Z_new/Z_old). This is also
+        # log E_new[exp(s-h)] per row, stable near zero with expm1/log1p.
+        move = v - current.v
+        shift = b @ move
+        increment = (shift - move).expm1()
+        trial = self.rows(v, increment)
+        direct = shift - ((trial.peak - current.peak) + (trial.norm - current.norm))
+        if self.matrix is None:
+            ratio = trial.ratio
         else:
-            delta = torch.empty_like(self.a)
-            for i, scores in self.tiles(trial.v):
-                delta[i] = scores.sub_(trial.peak[i, None]).sub_(trial.norm[i, None]).exp_().mv(change)
-        return -delta.log1p()
+            ratio = self.matrix.mv(trial.log_z.exp() * increment) / trial.norm.exp()
+        # A large displacement on a light column need not affect all rows.
+        # Use the direct expression only where the relative change is large.
+        change = torch.where(ratio.abs() <= .5, ratio.log1p(), direct)
+        return trial, self.a @ change
 
 
 def _stage(gamma):
@@ -191,6 +206,17 @@ def sinkhorn_accelerated(
         v = _center((initial - initial[0]) / eps + log_b)
 
     op = _Kernel(xs, ys, wa, eps, factor, cache)
+    rounding = _cost_rounding(xa, ya, eps, cost_scale)
+    compensate = xa.shape[1] <= 2 or not math.isfinite(rounding) or rounding > math.log1p(.01 * tol)
+
+    def verify(point):
+        f = -eps * (point.peak + point.norm)
+        g = eps * (point.v - log_b)
+        error = _all_pairs_l1(xa, ya, wa, wb, f, g, eps, cost_scale, compensate)
+        if not compensate and abs(error - tol) <= (1 + error) * math.expm1(rounding):
+            error = _all_pairs_l1(xa, ya, wa, wb, f, g, eps, cost_scale, True)
+        return f, g, error
+
     current = op.rows(v)
     log_c = op.columns(current)
     momentum = v
@@ -198,13 +224,20 @@ def sinkhorn_accelerated(
     alpha, budget = _stage(parameter)
     iterations = restarts = accepted = stages = 0
     reason = ""
+    gate = tol
     while True:
         error = float((log_c.exp() - wb).abs().sum())
         if not math.isfinite(error):
+            f, g, actual = verify(current)
             reason = "nonfinite iterate"
             break
-        if error <= tol or iterations >= max_iters:
-            break
+        if error <= gate or iterations >= max_iters:
+            f, g, actual = verify(current)
+            if actual <= tol or iterations >= max_iters or error == 0.:
+                break
+            # A borderline candidate failed the original-coordinate check.
+            # Continue with a tighter internal target while budget remains.
+            gate = .5 * error
         if stages == 0:
             stages = 1
         elif gamma is None and accepted >= budget:
@@ -216,8 +249,7 @@ def sinkhorn_accelerated(
         # Project onto the mean-zero gauge. The column reduction at an
         # accepted trial supplies the next Sinkhorn map.
         step = _center(v + log_b - log_c)
-        trial = op.rows(_center((alpha * momentum + step) / (1. + alpha)))
-        gain = wb @ (trial.v - v) - wa @ op.log_ratio(current, trial)
+        trial, gain = op.trial(current, _center((alpha * momentum + step) / (1. + alpha)), wb)
         if bool(gain >= _SIGMA * _kl(wb, log_c - log_b)):
             current = trial
             log_c = op.columns(current)
@@ -228,6 +260,7 @@ def sinkhorn_accelerated(
             restarts += 1
             if torch.equal(step, v):
                 iterations += 1
+                f, g, actual = verify(current)
                 reason = "stalled"
                 break
             current = op.rows(step)
@@ -235,14 +268,7 @@ def sinkhorn_accelerated(
             v = momentum = step
         iterations += 1
 
-    f = -eps * (current.peak + current.norm)
-    g = eps * (current.v - log_b)
     del op
-    rounding = _cost_rounding(xa, ya, eps, cost_scale)
-    compensate = x.shape[1] <= 2 or not math.isfinite(rounding) or rounding > math.log1p(.01 * tol)
-    actual = _all_pairs_l1(xa, ya, wa, wb, f, g, eps, cost_scale, compensate)
-    if not compensate and abs(actual - tol) <= (1 + actual) * math.expm1(rounding):
-        actual = _all_pairs_l1(xa, ya, wa, wb, f, g, eps, cost_scale, True)
     f, g = _extend_potentials(X, Y, a, b, ix, iy, f, g, eps, cost_scale)
     finite = bool(torch.isfinite(f).all() & torch.isfinite(g).all())
     ok = finite and math.isfinite(actual) and actual <= tol

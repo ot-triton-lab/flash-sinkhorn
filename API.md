@@ -479,6 +479,8 @@ correspond to very different errors. The final check evaluates all pairs on
 the original coordinates. Inspect `info.converged` and `info.reason`. A failure
 can indicate an iteration limit, a stalled or nonfinite iterate, or a discrepancy
 between the internal estimate and the final check.
+The descent test controls the dual objective. A warm start that exhausts its
+budget can have a larger marginal error than the supplied starting point.
 
 ### Newton Refinement
 

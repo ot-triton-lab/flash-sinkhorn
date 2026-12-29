@@ -173,3 +173,53 @@ def test_constant_warm_start_large_gauge():
     out = [sinkhorn_accelerated(x, y, a, b, eps=.03, max_iters=0, g_init=g) for g in (z,shift)]
     for a0, a1 in zip(out[0][:2],out[1][:2]):
         torch.testing.assert_close(a0, a1, rtol=0., atol=0.)
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_failed_candidate_check_can_recover(cache):
+    # FP64 roundoff at the first internal stopping candidate is large
+    # enough to reverse acceptance on the original coordinates.
+    x = torch.zeros(1, 1, dtype=D)
+    y = torch.tensor([[0.], [1.]], dtype=D)
+    b = torch.tensor([15., 85.], dtype=D)
+    f, g, info = sinkhorn_accelerated(x, y, b=b, eps=1.e-9, cache=cache)
+    assert info.converged
+    assert info.marginal_l1 <= 1.e-6
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_zero_cost_at_subnormal_epsilon(cache):
+    x = torch.zeros(1, 1, dtype=D)
+    f, g, info = sinkhorn_accelerated(x, x, eps=1.e-310, cache=cache)
+    assert info.converged and info.marginal_l1 == 0.
+    assert f.item() == g.item() == 0.
+
+
+def test_uneven_target_weights_and_small_epsilon():
+    x, y, a, _ = problem(15, 11)
+    b = torch.logspace(-12, 0, len(y), dtype=D)
+    b /= b.sum()
+    plans = []
+    for cache in (True, False):
+        f, g, info = sinkhorn_accelerated(x, y, a, b, eps=1.e-4, cache=cache, tol=1.e-9)
+        p = plan(x, y, a, b, f, g, 1.e-4, 1.)
+        assert info.converged and errors(p, a, b) < 1.e-9
+        assert info.restarts > 0
+        plans.append(p)
+    torch.testing.assert_close(*plans, atol=2.e-9, rtol=1.e-8)
+
+
+def test_tiled_trial_reuses_geometry(monkeypatch):
+    x, y, a, b = problem()
+    count = []
+    original = acc._Kernel._scores
+
+    def record(self, gram, x2, v):
+        count.append(1)
+        return original(self, gram, x2, v)
+
+    monkeypatch.setattr(acc._Kernel, "_scores", record)
+    _, _, info = sinkhorn_accelerated(x, y, a, b, eps=.017, cost_scale=.5,
+                                     gamma=.02, max_iters=14, cache=False)
+    assert info.restarts > 0
+    assert len(count) == 1 + info.iterations + info.restarts
