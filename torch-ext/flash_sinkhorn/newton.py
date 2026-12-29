@@ -166,20 +166,32 @@ def _cost_tiles(x, y, cost_scale, compensate=True):
     scale, factor = _split_scale(cost_scale)
     if scale < 1.:
         x, y, scale = x * scale, y * scale, 1.
-    # The compensated reduction uses a second feature tensor.
-    pairs = max(1, min(FP64Plan._TILE_ENTRIES, (1 if compensate else 2) * FP64Plan._TILE_ENTRIES // x.shape[1]))
+    # Avoid JIT compilation when the original calculation fits in one
+    # tile. The compensated torch reduction needs a second feature tensor.
+    capacity = FP64Plan._TILE_ENTRIES
+    pairs = max(1, min(capacity, (1 if compensate else 2) * capacity // x.shape[1]))
+    fused = (x.is_cuda and x.dtype == y.dtype == torch.float64
+             and 3 <= x.shape[1] <= 1024 and len(x) * len(y) > pairs)
+    if fused:
+        from .kernels._newton_cost import distance_rows
+        scale_tensor = x.new_tensor(scale)
+        # Bound the subsequent FP64 pairwise workspaces independently of d.
+        pairs = min(capacity, 1 << 20)
     cols = min(len(y), pairs)
     rows = pairs // cols
     for start in range(0, len(x), rows):
         i = slice(start, start + rows)
         for offset in range(0, len(y), cols):
             j = slice(offset, offset + cols)
-            delta = x[i, None] - y[None, j]
-            if scale != 1.:
-                delta.mul_(scale)
-            cost = (_sum_squares(delta) if compensate else delta.square_().sum(-1)).mul_(factor)
-            del delta
-            yield i, j, cost
+            if fused:
+                cost = distance_rows(x[i], y[j], scale_tensor, compensate)
+            else:
+                delta = x[i, None] - y[None, j]
+                if scale != 1.:
+                    delta.mul_(scale)
+                cost = _sum_squares(delta) if compensate else delta.square_().sum(-1)
+                del delta
+            yield i, j, cost.mul_(factor)
 
 
 def _all_pairs_l1(x, y, a, b, f, g, eps, cost_scale, compensate=True):
