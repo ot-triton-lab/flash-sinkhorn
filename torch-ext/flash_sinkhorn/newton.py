@@ -250,10 +250,10 @@ def sinkhorn_newton(
     topk : int
         Entries kept per plan row by "topk".
     compare_warm_start : bool
-        By default a verified solution meeting tol is accepted without
-        comparing it to g_init. Set True to prefer the starting potentials
-        if their marginal error is smaller, even on success. On failure
-        both modes keep the better result. Ignored without g_init.
+        With positive weights, accept a verified solution meeting tol by
+        default. Set True to prefer a more accurate starting point even
+        on success. Both modes retain the comparison on failure or when
+        zero-weight points require extension. Ignored without g_init.
 
     Notes
     -----
@@ -362,9 +362,9 @@ def sinkhorn_newton(
     changed = warm is not None and active_g is not warm[1]
     if changed and error == 0. and not compensate:
         error = check(active_f, active_g, force=True)
-    # The candidate has already been checked on the original coordinates.
-    # Only failures and explicit requests need the warm-start comparison.
-    verified_success = not reason and error <= tol
+    # A c-transform at an inactive point can still overflow after the active
+    # solve passes. Preserve the fallback there without extending both plans.
+    verified_success = not reason and error <= tol and len(wa) == n and len(wb) == m
     compare = changed and (compare_warm_start or not verified_success)
     if compare and error != 0. and (compensate or not _improves(
             wa, wb, warm, (active_f, active_g), error + (1 + error) * uncertainty, eps)):

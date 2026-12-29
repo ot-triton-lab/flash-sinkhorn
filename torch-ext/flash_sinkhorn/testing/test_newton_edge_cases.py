@@ -401,6 +401,17 @@ def test_warm_start_selection(monkeypatch, tol, compare, keep_start, converged):
     assert info.reason == ("" if converged else "final check")
 
 
+def test_extension_failure_retains_better_warm_start():
+    # The active solve can meet tol even though the c-transform overflows
+    # at a distant zero-mass source. Preserve the exact active start on failure.
+    x, y, a = cloud(0, 1e200), cloud(0, 1), vec(1, 0)
+    start = vec(65536., 65537.)
+    f, g, info = solve(x, y, a=a, eps=3e-5, tol=2e-7, g_init=start, sweeps=0, max_steps=1)
+    assert not info.converged and info.reason == "final check"
+    assert not torch.isfinite(f[1])
+    assert torch.equal(g, start) and info.marginal_l1 == 0.
+
+
 def test_defaults_and_last_trial(monkeypatch):
     import inspect
 

@@ -118,6 +118,8 @@ def test_perfect_start(G,eps,tol,compare_warm_start):
         # For this one row the column L1 error dominates the row error.
         e = .5 * sum(abs(math.expm1(math.fsum((float(f),float(v),-j))/eps)) for j,v in enumerate(g))
         errors.append(e)
+        if steps:
+            assert info.converged
         assert info.marginal_l1 == pytest.approx(e, abs=1e-15)
     assert errors[0] == 0
     # A large gauge can obscure an exact start in the working coordinates.

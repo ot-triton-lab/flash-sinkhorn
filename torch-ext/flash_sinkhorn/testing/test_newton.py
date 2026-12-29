@@ -67,16 +67,19 @@ def test_warm_start_translation_and_gauge():
 
 
 @pytest.mark.parametrize("device", devices)
-def test_verified_warm_start_only_checks_result(monkeypatch, device):
-    # Two features force the compensated path, which always checked the start.
-    x, y, a, b = problem(d=2, device=device)
+@pytest.mark.parametrize("d", [2, 3])
+def test_verified_warm_start_only_checks_result(monkeypatch, device, d):
+    # Exercise both compensated and ordinary verification.
+    x, y, a, b = problem(d=d, device=device)
     original, calls = module._all_pairs_l1, []
 
     def check(*args, **kwargs):
+        assert args[8] == (d == 2)
         calls.append(args[5].clone())
         return original(*args, **kwargs)
 
     monkeypatch.setattr(module, "_all_pairs_l1", check)
+    monkeypatch.setattr(module, "_improves", lambda *args: pytest.fail("unexpected warm-start comparison"))
     f, g, info = sinkhorn_newton(x, y, a, b, eps=.2, g_init=torch.zeros_like(b), tol=1e-9)
     assert info.converged and info.steps > 0
     assert len(calls) == 1 and torch.equal(calls[0], g)
